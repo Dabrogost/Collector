@@ -1,4 +1,4 @@
-import { getHostname, isMediaOrManifestRequest } from './classify.js';
+import { getHostname, getRegistrableDomain, isMediaOrManifestRequest } from './classify.js';
 import { formatDuration, truncateString } from './util.js';
 
 function mdCell(val) {
@@ -57,8 +57,17 @@ function formatStackTop(frames) {
   return `${fn} @ ${url}:${line}:${col}`;
 }
 
+function endpointSignature(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return String(rawUrl || '').split('?')[0];
+  }
+}
+
 /**
- * Generate the RE & Ad-Block summary.md brief with all 8 SPEC sections.
+ * Generate the RE & Ad-Block summary.md brief with all SPEC sections plus RE/ad-block leads.
  * @param {{ session: object, requests?: object[], scripts?: object[], events?: object[], latestSnapshot?: object | null }} params
  * @returns {string}
  */
@@ -78,6 +87,15 @@ export function generateSummaryMarkdown({
     session?.endedAt && session?.startedAt
       ? Math.max(0, session.endedAt - session.startedAt)
       : 0;
+  const targetEvents = events.filter((e) => e.kind === 'target');
+  const wsSseEvents = events.filter((e) => e.kind === 'ws' || e.kind === 'sse');
+  const wsFramesCount = wsSseEvents.filter(
+    (e) => e.wsEvent === 'frame_sent' || e.wsEvent === 'frame_received' || e.wsEvent === 'sse_message',
+  ).length;
+  const storage = latestSnapshot?.storage || {};
+  const idbList = Array.isArray(storage.indexedDB) ? storage.indexedDB : [];
+  const cacheList = Array.isArray(storage.caches) ? storage.caches : [];
+  const swList = Array.isArray(storage.serviceWorkers) ? storage.serviceWorkers : [];
 
   // 1. Capture Metadata
   lines.push(`# RE & Ad-Block Summary: ${session?.hostname || 'unknown-host'}`);
@@ -94,7 +112,13 @@ export function generateSummaryMarkdown({
   lines.push(`- **Requests:** ${totalRequests} total (${firstPartyCount} first-party, ${thirdPartyCount} third-party)`);
   lines.push(`- **Captured Bodies:** ${capturedBodiesCount}`);
   lines.push(`- **Captured Scripts:** ${scripts.length}`);
+  lines.push(`- **Child Targets (OOPIFs / Workers):** ${targetEvents.length}`);
+  lines.push(`- **WebSocket / SSE Frames:** ${wsFramesCount}`);
+  lines.push(`- **Viewport Screenshot:** ${latestSnapshot?.screenshotHash ? `dom/screenshot.${latestSnapshot.screenshotExt || 'webp'}` : 'Not captured'}`);
   lines.push(`- **MAIN-world Hooks:** ${session?.options?.mainHooks ? 'Enabled' : 'Disabled'}`);
+  lines.push(
+    `- **Storage:** ${Array.isArray(storage.cookies) ? storage.cookies.length : 0} cookies, ${storage.localStorage?.count ?? 0} localStorage, ${storage.sessionStorage?.count ?? 0} sessionStorage, ${idbList.length} IndexedDB DBs${idbList.length ? ` (${idbList.slice(0, 6).map((d) => d.name).join(', ')})` : ''}, ${cacheList.length} caches, ${swList.length} service workers`,
+  );
   lines.push('');
 
   // 2. Third-Party Domains Table
@@ -129,19 +153,40 @@ export function generateSummaryMarkdown({
   }
   lines.push('');
 
-  // 3. Manifest & Media Endpoints
+  // 3. Manifest & Media Endpoints (collapsed by method + status + origin/pathname + initiator)
   lines.push('## 3. Manifest & Media Endpoints');
   lines.push('');
   const mediaReqs = requests.filter((r) => isMediaOrManifestRequest(r));
   if (mediaReqs.length === 0) {
     lines.push('_No `.m3u8`, `.mpd`, or media API endpoints detected._');
   } else {
-    lines.push('| Method | Status | Type / Tags | URL | Initiator |');
-    lines.push('| --- | ---: | --- | --- | --- |');
-    for (const req of mediaReqs.slice(0, 50)) {
-      const tagStr = (req.tags || []).join(', ') || req.mimeType || req.resourceType || '';
+    const groupedMedia = new Map();
+    for (const req of mediaReqs) {
+      const method = req.method || 'GET';
+      const status = req.status ?? '-';
+      const initLoc = formatInitiatorLocation(req);
+      const sig = endpointSignature(req.url);
+      const groupKey = `${method}\0${status}\0${sig}\0${initLoc}`;
+      const existing = groupedMedia.get(groupKey);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        groupedMedia.set(groupKey, {
+          count: 1,
+          method,
+          status,
+          tagStr: (req.tags || []).join(', ') || req.mimeType || req.resourceType || '',
+          sampleUrl: req.url,
+          initLoc,
+        });
+      }
+    }
+    const mediaRows = Array.from(groupedMedia.values());
+    lines.push('| Count | Method | Status | Type / Tags | Endpoint | Initiator |');
+    lines.push('| ---: | --- | ---: | --- | --- | --- |');
+    for (const row of mediaRows.slice(0, 50)) {
       lines.push(
-        `| ${mdCell(req.method || 'GET')} | ${req.status ?? '-'} | ${mdCell(tagStr)} | \`${mdCell(truncateString(req.url, 180))}\` | \`${mdCell(truncateString(formatInitiatorLocation(req), 140))}\` |`,
+        `| ${row.count} | ${mdCell(row.method)} | ${row.status} | ${mdCell(row.tagStr)} | \`${mdCell(truncateString(row.sampleUrl, 160))}\` | \`${mdCell(truncateString(row.initLoc, 130))}\` |`,
       );
     }
   }
@@ -182,7 +227,7 @@ export function generateSummaryMarkdown({
   }
   lines.push('');
 
-  // 5. Inline / Eval / Dynamic Scripts
+  // 5. Inline / Eval / Dynamic & Obfuscated Scripts
   lines.push('## 5. Inline / Eval / Dynamic Scripts');
   lines.push('');
   const dynamicScripts = scripts.filter((s) => s.isEval || s.isBlob || s.isInline || !s.url);
@@ -200,20 +245,44 @@ export function generateSummaryMarkdown({
   }
   lines.push('');
 
+  const obfuscatedScripts = scripts
+    .filter((s) => (s.obfuscationScore || 0) >= 35)
+    .sort((a, b) => (b.obfuscationScore || 0) - (a.obfuscationScore || 0));
+  if (obfuscatedScripts.length > 0) {
+    lines.push('### Flagged Obfuscated Scripts');
+    lines.push('');
+    lines.push('| Score | Signals | Length | Hash (12) | URL / Context |');
+    lines.push('| ---: | --- | ---: | --- | --- |');
+    for (const sc of obfuscatedScripts.slice(0, 25)) {
+      lines.push(
+        `| ${sc.obfuscationScore} | ${mdCell((sc.obfuscationSignals || []).join(', '))} | ${sc.length ?? 0} | \`${mdCell((sc.hash || '').slice(0, 12))}\` | \`${mdCell(truncateString(sc.url || '(anonymous eval)', 140))}\` |`,
+      );
+    }
+    lines.push('');
+  }
+
   // 6. Detected Overlays & Ad Candidates
   lines.push('## 6. Detected Overlays & Ad Candidates');
   lines.push('');
+  const scrollLock = latestSnapshot?.overlays?.scrollLock;
+  if (scrollLock) {
+    lines.push(
+      `- **Scroll-Lock Detected:** ${scrollLock.locked ? 'Yes' : 'No'} (\`html\` overflow: \`${scrollLock.html?.overflow || 'visible'}\`, \`body\` overflow: \`${scrollLock.body?.overflow || 'visible'}\`)`,
+    );
+    lines.push('');
+  }
   const overlayCandidates = latestSnapshot?.overlays?.candidates || [];
   if (overlayCandidates.length === 0) {
     lines.push('_No overlay or ad element candidates detected in DOM snapshots._');
   } else {
-    lines.push('| Tag | Reasons | Pos / Z-Index | Viewport % | Selector |');
-    lines.push('| --- | --- | --- | ---: | --- |');
+    lines.push('| Tag | Reasons | Pos / Z-Index | Viewport % | Listeners | Selector |');
+    lines.push('| --- | --- | --- | ---: | ---: | --- |');
     for (const cand of overlayCandidates.slice(0, 40)) {
       const posZ = `${cand.computed?.position || 'static'} / ${cand.computed?.zIndex ?? 'auto'}`;
       const pct = `${((cand.rect?.viewportCoverageRatio || 0) * 100).toFixed(1)}%`;
+      const listenerCount = Array.isArray(cand.eventListeners) ? cand.eventListeners.length : 0;
       lines.push(
-        `| \`${mdCell(cand.tag)}\` | ${mdCell((cand.reasons || []).join(', '))} | ${mdCell(posZ)} | ${pct} | \`${mdCell(truncateString(cand.selector, 120))}\` |`,
+        `| \`${mdCell(cand.tag)}\` | ${mdCell((cand.reasons || []).join(', '))} | ${mdCell(posZ)} | ${pct} | ${listenerCount} | \`${mdCell(truncateString(cand.selector, 120))}\` |`,
       );
     }
   }
@@ -279,6 +348,126 @@ export function generateSummaryMarkdown({
       lines.push(
         `| ${item.count} | ${mdCell(item.kind)} | ${mdCell(truncateString(item.text, 160))} | \`${mdCell(truncateString(item.location, 140))}\` |`,
       );
+    }
+  }
+  lines.push('');
+
+  // 9. Child Targets, WebSockets & SSE
+  lines.push('## 9. Child Targets, WebSockets & SSE');
+  lines.push('');
+  if (targetEvents.length === 0) {
+    lines.push('_No child targets (OOPIFs or workers) attached._');
+  } else {
+    lines.push('### Attached Child Targets');
+    lines.push('');
+    lines.push('| Type | Session ID | URL |');
+    lines.push('| --- | --- | --- |');
+    for (const t of targetEvents.slice(0, 30)) {
+      lines.push(
+        `| ${mdCell(t.targetType || 'other')} | \`${mdCell(t.childSessionId || '')}\` | \`${mdCell(truncateString(t.url || '(no url)', 160))}\` |`,
+      );
+    }
+    lines.push('');
+  }
+
+  const wsSummaryMap = new Map();
+  for (const ev of wsSseEvents) {
+    const key = ev.requestId || 'unknown';
+    let entry = wsSummaryMap.get(key);
+    if (!entry) {
+      entry = {
+        kind: ev.kind,
+        url: ev.url || '',
+        sent: 0,
+        received: 0,
+        initiator: ev.initiator?.stack?.[0]?.url || ev.initiator?.url || '',
+      };
+      wsSummaryMap.set(key, entry);
+    }
+    if (ev.url) entry.url = ev.url;
+    if (ev.initiator) entry.initiator = ev.initiator?.stack?.[0]?.url || ev.initiator?.url || entry.initiator;
+    if (ev.wsEvent === 'frame_sent') entry.sent += 1;
+    if (ev.wsEvent === 'frame_received' || ev.wsEvent === 'sse_message') entry.received += 1;
+  }
+  const wsEntries = Array.from(wsSummaryMap.values());
+  if (wsEntries.length === 0) {
+    lines.push('_No WebSocket or SSE streams captured._');
+  } else {
+    lines.push('### WebSocket & SSE Streams');
+    lines.push('');
+    lines.push('| Kind | Sent | Received | URL | Initiator |');
+    lines.push('| --- | ---: | ---: | --- | --- |');
+    for (const ws of wsEntries.slice(0, 30)) {
+      lines.push(
+        `| ${mdCell(ws.kind)} | ${ws.sent} | ${ws.received} | \`${mdCell(truncateString(ws.url || '(opened before capture)', 150))}\` | \`${mdCell(truncateString(ws.initiator || 'unknown', 120))}\` |`,
+      );
+    }
+  }
+  lines.push('');
+
+  // 10. Ad-Block Filter & Scriptlet Leads
+  lines.push('## 10. Ad-Block Filter & Scriptlet Leads');
+  lines.push('');
+  const pageDomain = getRegistrableDomain(session?.hostname || '') || session?.hostname || 'example.com';
+  const adDomains = Array.from(
+    new Set(
+      domainRows
+        .filter((d) => d.tags.has('ad/tracker-keyword'))
+        .map((d) => d.domain),
+    ),
+  );
+  const cosmeticSelectors = overlayCandidates
+    .filter((c) => c.selector && (c.reasons?.includes('large_viewport_overlay') || c.reasons?.includes('fixed_high_z') || c.reasons?.includes('ad_overlay_keyword')))
+    .slice(0, 10)
+    .map((c) => c.selector);
+  const intervalHooks = events.filter((e) => e.kind === 'hook' && e.hookType === 'set_interval');
+  const openHooks = events.filter((e) => e.kind === 'hook' && e.hookType === 'window_open');
+  const globalClicks = Array.isArray(latestSnapshot?.overlays?.globalClickListeners)
+    ? latestSnapshot.overlays.globalClickListeners
+    : [];
+
+  if (adDomains.length === 0 && cosmeticSelectors.length === 0 && !scrollLock?.locked && intervalHooks.length === 0 && openHooks.length === 0 && globalClicks.length === 0) {
+    lines.push('_No automated filter or scriptlet leads generated for this session._');
+  } else {
+    if (adDomains.length > 0) {
+      lines.push('**Network Domain Leads (verify before adding):**');
+      lines.push('```adblock');
+      for (const dom of adDomains.slice(0, 20)) {
+        lines.push(`||${dom}^`);
+      }
+      lines.push('```');
+      lines.push('');
+    }
+
+    if (cosmeticSelectors.length > 0 || scrollLock?.locked) {
+      lines.push('**Cosmetic & Scroll-Lock Leads:**');
+      lines.push('```adblock');
+      if (scrollLock?.locked) {
+        lines.push(`${pageDomain}##html,body:style(overflow: auto !important)`);
+      }
+      for (const sel of cosmeticSelectors) {
+        lines.push(`${pageDomain}##${sel}`);
+      }
+      lines.push('```');
+      lines.push('');
+    }
+
+    if (intervalHooks.length > 0 || openHooks.length > 0 || globalClicks.length > 0) {
+      lines.push('**Scriptlet & Listener Leads:**');
+      if (intervalHooks.length > 0) {
+        lines.push(`- \`${pageDomain}##+js(no-setInterval-if, <pattern>)\` — ${intervalHooks.length} \`setInterval\` registration(s) logged in \`dom/mutations.jsonl\`.`);
+      }
+      if (openHooks.length > 0) {
+        lines.push(`- \`${pageDomain}##+js(no-window-open-if, <pattern>)\` — ${openHooks.length} \`window.open\` call(s) logged in \`dom/mutations.jsonl\`.`);
+      }
+      if (globalClicks.length > 0) {
+        const thirdPartyClickScripts = Array.from(
+          new Set(globalClicks.map((l) => l.scriptUrl).filter(Boolean)),
+        ).slice(0, 5);
+        lines.push(
+          `- ${globalClicks.length} global click/pointer/unload listener(s) detected on \`document\`/\`window\`${thirdPartyClickScripts.length ? ` (scripts: ${thirdPartyClickScripts.map((u) => `\`${truncateString(u, 100)}\``).join(', ')})` : ''}.`,
+        );
+      }
     }
   }
   lines.push('');

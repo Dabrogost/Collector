@@ -76,6 +76,14 @@
           <input id="opt-skip-binary" type="checkbox" checked>
           <span>Skip binary/media bodies <small>(keep .m3u8/.mpd)</small></span>
         </label>
+        <label class="checkbox-row" for="opt-capture-screenshot">
+          <input id="opt-capture-screenshot" type="checkbox" checked>
+          <span>Capture viewport screenshot <small>(WebP on snapshot/stop)</small></span>
+        </label>
+        <label class="checkbox-row" for="opt-attach-targets">
+          <input id="opt-attach-targets" type="checkbox" checked>
+          <span>Attach iframes &amp; workers <small>(OOPIFs &amp; service/web workers)</small></span>
+        </label>
         <div class="number-row">
           <label for="opt-max-body-mb">Max body size (MB)</label>
           <input id="opt-max-body-mb" type="number" min="1" max="50" step="1" value="3">

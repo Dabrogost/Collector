@@ -29,6 +29,8 @@ const el = {
   statSnapshots: document.getElementById('stat-snapshots'),
   optMainHooks: document.getElementById('opt-main-hooks'),
   optSkipBinary: document.getElementById('opt-skip-binary'),
+  optCaptureScreenshot: document.getElementById('opt-capture-screenshot'),
+  optAttachTargets: document.getElementById('opt-attach-targets'),
   optMaxBodyMb: document.getElementById('opt-max-body-mb'),
   btnPickFolder: document.getElementById('btn-pick-folder'),
   exportFolderLabel: document.getElementById('export-folder-label'),
@@ -83,6 +85,8 @@ function readOptionsFromDom() {
   return {
     mainHooks: Boolean(el.optMainHooks.checked),
     skipBinaryMedia: Boolean(el.optSkipBinary.checked),
+    captureScreenshot: Boolean(el.optCaptureScreenshot.checked),
+    attachChildTargets: Boolean(el.optAttachTargets.checked),
     maxBodyMb: clamped,
   };
 }
@@ -96,6 +100,8 @@ async function loadOptionsFromDb() {
   if (saved && typeof saved === 'object') {
     el.optMainHooks.checked = Boolean(saved.mainHooks);
     el.optSkipBinary.checked = saved.skipBinaryMedia !== false;
+    el.optCaptureScreenshot.checked = saved.captureScreenshot !== false;
+    el.optAttachTargets.checked = saved.attachChildTargets !== false;
     const clamped = Math.min(50, Math.max(1, Number(saved.maxBodyMb) || 3));
     el.optMaxBodyMb.value = String(clamped);
   }
@@ -156,6 +162,8 @@ function renderStatus({ recordingState, activeSession, session }) {
 
   el.optMainHooks.disabled = currentState !== 'idle';
   el.optSkipBinary.disabled = currentState !== 'idle';
+  el.optCaptureScreenshot.disabled = currentState !== 'idle';
+  el.optAttachTargets.disabled = currentState !== 'idle';
   el.optMaxBodyMb.disabled = currentState !== 'idle';
 
   const target = session?.url || activeSession?.url || '';
@@ -373,6 +381,8 @@ el.btnClearLog.addEventListener('click', () => {
 
 el.optMainHooks.addEventListener('change', saveOptionsToDb);
 el.optSkipBinary.addEventListener('change', saveOptionsToDb);
+el.optCaptureScreenshot.addEventListener('change', saveOptionsToDb);
+el.optAttachTargets.addEventListener('change', saveOptionsToDb);
 el.optMaxBodyMb.addEventListener('change', saveOptionsToDb);
 
 el.btnPickFolder.addEventListener('click', async () => {

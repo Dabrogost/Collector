@@ -293,6 +293,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             tabId: active.tabId,
             sessionId: active.sessionId,
             trigger: 'manual',
+            options: active.options || {},
           });
           emitActivityLog({
             level: 'info',
@@ -325,6 +326,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
                 tabId: active.tabId,
                 sessionId: active.sessionId,
                 trigger: 'auto_stop',
+                options: active.options || {},
               });
             } catch (snapErr) {
               console.warn('Auto snapshot before stop failed:', snapErr);

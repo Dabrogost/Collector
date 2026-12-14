@@ -352,6 +352,8 @@ describe('db.js (strict auto-commit IndexedDB)', () => {
 
     await dbMod.putBodyIfAbsent({ hash: 'shared_hash', content: 'shared', size: 6 });
     await dbMod.putBodyIfAbsent({ hash: 'only_s1_hash', content: 'only1', size: 5 });
+    await dbMod.putBodyIfAbsent({ hash: 'shot_s1_hash', content: new Uint8Array([9, 8]), size: 2 });
+    await dbMod.putBodyIfAbsent({ hash: 'shot_s2_hash', content: new Uint8Array([7, 6]), size: 2 });
 
     await dbMod.putRequest({ key: 's1:r1', sessionId: 's1', requestId: 'r1', bodyHash: 'only_s1_hash', wallTime: 1 });
     await dbMod.putRequest({ key: 's1:r2', sessionId: 's1', requestId: 'r2', bodyHash: 'shared_hash', wallTime: 2 });
@@ -363,7 +365,8 @@ describe('db.js (strict auto-commit IndexedDB)', () => {
       { sessionId: 's2', kind: 'console', timestamp: 2, text: 'keep' },
     ]);
     await dbMod.addSnapshot({ sessionId: 's1', kind: 'initial_html', capturedAt: 1, html: '<html/>' });
-    await dbMod.addSnapshot({ sessionId: 's1', kind: 'dom_snapshot', capturedAt: 2, renderedHtml: '<html/>' });
+    await dbMod.addSnapshot({ sessionId: 's1', kind: 'dom_snapshot', capturedAt: 2, renderedHtml: '<html/>', screenshotHash: 'shot_s1_hash' });
+    await dbMod.addSnapshot({ sessionId: 's2', kind: 'dom_snapshot', capturedAt: 3, renderedHtml: '<html/>', screenshotHash: 'shot_s2_hash' });
 
     await dbMod.deleteSession('s1');
 
@@ -373,14 +376,17 @@ describe('db.js (strict auto-commit IndexedDB)', () => {
     assert.equal((await dbMod.getSessionEvents('s1')).length, 0);
     assert.equal((await dbMod.getSessionSnapshots('s1')).length, 0);
 
-    // only_s1_hash is garbage-collected, shared_hash is preserved for s2
+    // only_s1_hash and shot_s1_hash are garbage-collected; shared_hash and shot_s2_hash are preserved for s2
     assert.equal(await dbMod.getBody('only_s1_hash'), null);
+    assert.equal(await dbMod.getBody('shot_s1_hash'), null);
     assert.equal((await dbMod.getBody('shared_hash')).content, 'shared');
+    assert.ok(await dbMod.getBody('shot_s2_hash'));
 
     const s2Full = await dbMod.loadFullSessionData('s2');
     assert.equal(s2Full.requests.length, 1);
     assert.equal(s2Full.events.length, 1);
     assert.equal(s2Full.bodiesByHash.get('shared_hash').content, 'shared');
+    assert.ok(s2Full.bodiesByHash.has('shot_s2_hash'));
   });
 
   it('reconciles stale recording sessions except the active session', async () => {

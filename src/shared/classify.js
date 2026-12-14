@@ -291,3 +291,58 @@ export function isMediaOrManifestRequest(req) {
   const ext = getPathnameExtension(req.url || '');
   return mime.includes('mpegurl') || mime.includes('dash+xml') || ext === '.m3u8' || ext === '.mpd';
 }
+
+/**
+ * Compute lightweight obfuscation heuristics over a bounded prefix (250 KB) of script source.
+ * @param {string} [source='']
+ * @returns {{ score: number, signals: string[] }}
+ */
+export function analyzeScriptObfuscation(source = '') {
+  if (!source || typeof source !== 'string') {
+    return { score: 0, signals: [] };
+  }
+  const sample = source.length > 250_000 ? source.slice(0, 250_000) : source;
+  const signals = [];
+  let score = 0;
+
+  const hexIds = sample.match(/\b_0x[a-f0-9]{3,}\b/gi);
+  if (hexIds && hexIds.length >= 6) {
+    signals.push('hex_identifiers');
+    score += 35;
+  }
+
+  const escapes = sample.match(/\\x[0-9a-f]{2}|\\u[0-9a-f]{4}/gi);
+  if (escapes && escapes.length >= 25) {
+    signals.push('encoded_escapes');
+    score += 25;
+  }
+
+  if (/\beval\s*\(|\bnew\s+Function\s*\(|\bFunction\s*\(/.test(sample)) {
+    signals.push('dynamic_eval');
+    score += 15;
+  }
+
+  if (/\batob\s*\(|\bString\.fromCharCode\b/.test(sample)) {
+    signals.push('string_decoding');
+    score += 15;
+  }
+
+  if (/\bdebugger\b\s*;?/.test(sample)) {
+    signals.push('anti_debug_statement');
+    score += 15;
+  }
+
+  if (sample.length > 10_000) {
+    const lineCount = (sample.match(/\n/g) || []).length + 1;
+    const avgLineLen = sample.length / lineCount;
+    if (avgLineLen > 2000) {
+      signals.push('single_line_blob');
+      score += 10;
+    }
+  }
+
+  return {
+    score: Math.min(100, score),
+    signals,
+  };
+}

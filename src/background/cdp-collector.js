@@ -11,6 +11,7 @@ import {
   shouldCaptureBody,
   inferExtension,
   classifyRequestTags,
+  analyzeScriptObfuscation,
 } from '../shared/classify.js';
 import {
   createSession,
@@ -31,6 +32,8 @@ const INTERNAL_SOURCE_PREFIX = '__devtools_re_collector_internal__/';
 const TEXT_DECODER = new TextDecoder('utf-8', { fatal: false });
 const TEXT_ENCODER = new TextEncoder();
 const MAX_SCRIPT_BYTES = 15 * 1024 * 1024;
+const MAX_POST_DATA_CHARS = 64000;
+const MAX_WS_FRAMES_PER_SESSION = 2000;
 
 // Ephemeral queues to serialize concurrent CDP handlers per requestId / session metadata without storing capture state.
 const inFlightRequestOps = new Map();
@@ -48,8 +51,23 @@ function enqueueRequestOp(opKey, fn) {
   return tracked;
 }
 
-export async function sendCdp(tabId, method, params = {}) {
-  return chrome.debugger.sendCommand({ tabId }, method, params);
+export function makeDebuggee(sourceOrTabId) {
+  if (typeof sourceOrTabId === 'number') {
+    return { tabId: sourceOrTabId };
+  }
+  const target = { tabId: sourceOrTabId.tabId };
+  if (sourceOrTabId.sessionId) {
+    target.sessionId = sourceOrTabId.sessionId;
+  }
+  return target;
+}
+
+function scopeId(childSessionId, rawId) {
+  return childSessionId ? `${childSessionId}:${rawId}` : rawId;
+}
+
+export async function sendCdp(targetOrTabId, method, params = {}) {
+  return chrome.debugger.sendCommand(makeDebuggee(targetOrTabId), method, params);
 }
 
 export async function getActiveSession() {
@@ -117,7 +135,7 @@ function flattenInitiator(initiator) {
 function extractPostData(request) {
   if (!request?.hasPostData) return null;
   if (typeof request.postData === 'string' && request.postData.length > 0) {
-    return truncateString(request.postData, 16000);
+    return truncateString(request.postData, MAX_POST_DATA_CHARS);
   }
   if (Array.isArray(request.postDataEntries) && request.postDataEntries.length > 0) {
     const parts = [];
@@ -131,7 +149,7 @@ function extractPostData(request) {
       }
     }
     if (parts.length > 0) {
-      return truncateString(parts.join(''), 16000);
+      return truncateString(parts.join(''), MAX_POST_DATA_CHARS);
     }
   }
   return null;
@@ -185,6 +203,13 @@ function formatCallFrames(stackTrace) {
   }));
 }
 
+async function loadTaggedMainHooksSource() {
+  const hookUrl = chrome.runtime.getURL('hooks/main-hooks.js');
+  const response = await fetch(hookUrl);
+  const rawSource = await response.text();
+  return `${rawSource}\n//# sourceURL=${INTERNAL_SOURCE_PREFIX}main-hooks.js`;
+}
+
 export async function detachCapture(tabId) {
   if (typeof tabId !== 'number') return;
   try {
@@ -197,7 +222,7 @@ export async function detachCapture(tabId) {
 /**
  * Attach chrome.debugger to tab, persist session before enabling CDP domains so
  * replayed Debugger.scriptParsed events are captured, neutralize anti-debugging pauses,
- * and optionally reload the tab.
+ * auto-attach OOPIFs/workers if enabled, and optionally reload the tab.
  */
 export async function attachAndStartCapture({ tab, sessionId, options, reload = false }) {
   const tabId = tab.id;
@@ -223,6 +248,8 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
     mainHooks: Boolean(options?.mainHooks),
     maxBodyMb: Math.min(50, Math.max(1, Number(options?.maxBodyMb) || 3)),
     skipBinaryMedia: options?.skipBinaryMedia !== false,
+    captureScreenshot: options?.captureScreenshot !== false,
+    attachChildTargets: options?.attachChildTargets !== false,
   };
 
   const sessionRecord = {
@@ -248,6 +275,8 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
       consoleErrors: 0,
       snapshots: 0,
       mutations: 0,
+      wsFrames: 0,
+      targets: 0,
     },
   };
 
@@ -281,6 +310,18 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
       // Storage domain does not require/support Storage.enable in all Chrome versions
     }
 
+    if (normalizedOptions.attachChildTargets) {
+      try {
+        await sendCdp(tabId, 'Target.setAutoAttach', {
+          autoAttach: true,
+          waitForDebuggerOnStart: false,
+          flatten: true,
+        });
+      } catch (targetErr) {
+        console.warn('Target.setAutoAttach failed:', targetErr);
+      }
+    }
+
     let mainFrameId = null;
     try {
       const frameTree = await sendCdp(tabId, 'Page.getFrameTree');
@@ -299,7 +340,8 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
             height: globalThis.innerHeight || 0,
             devicePixelRatio: globalThis.devicePixelRatio || 1
           }
-        }))()\n//# sourceURL=${INTERNAL_SOURCE_PREFIX}env-info.js`,
+        }))()
+//# sourceURL=${INTERNAL_SOURCE_PREFIX}env-info.js`,
         returnByValue: true,
       });
       if (evalRes?.result?.value) {
@@ -326,10 +368,7 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
 
     if (normalizedOptions.mainHooks) {
       try {
-        const hookUrl = chrome.runtime.getURL('hooks/main-hooks.js');
-        const response = await fetch(hookUrl);
-        const rawSource = await response.text();
-        const source = `${rawSource}\n//# sourceURL=${INTERNAL_SOURCE_PREFIX}main-hooks.js`;
+        const source = await loadTaggedMainHooksSource();
         await sendCdp(tabId, 'Page.addScriptToEvaluateOnNewDocument', { source });
         if (!reload) {
           await chrome.scripting.executeScript({
@@ -357,9 +396,7 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
 }
 
 /**
- * Handle an incoming CDP event for the active capture session.
- * Enqueues Network.* operations synchronously by tabId:requestId before any await
- * so loadingFinished cannot overtake responseReceived or requestWillBeSent.
+ * Handle an incoming CDP event for the active capture session (main target or child OOPIF/worker).
  */
 export async function handleCdpEvent(source, method, params, onTelemetryChange, onActivityLog) {
   if (
@@ -370,22 +407,102 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
     method === 'Network.loadingFinished' ||
     method === 'Network.loadingFailed'
   ) {
-    const reqId = params?.requestId;
-    if (!reqId) return;
-    const opKey = `${source.tabId}:${reqId}`;
+    const rawReqId = params?.requestId;
+    if (!rawReqId) return;
+    const scopedReqId = scopeId(source.sessionId, rawReqId);
+    const opKey = `${source.tabId}:${scopedReqId}`;
     return enqueueRequestOp(opKey, async () => {
       const active = await getActiveSession();
       if (!active || active.tabId !== source.tabId) return;
-      await handleNetworkEvent(active, method, params, onTelemetryChange, onActivityLog);
+      await handleNetworkEvent(active, source, method, params, rawReqId, scopedReqId, onTelemetryChange, onActivityLog);
     });
   }
 
   const active = await getActiveSession();
   if (!active || active.tabId !== source.tabId) return;
   const { sessionId, tabId } = active;
+  const debuggee = makeDebuggee(source);
 
   switch (method) {
+    case 'Target.attachedToTarget': {
+      const childSessionId = params?.sessionId;
+      const info = params?.targetInfo || {};
+      const targetUrl = info.url || '';
+      if (
+        !childSessionId ||
+        targetUrl.startsWith('chrome-extension://') ||
+        targetUrl.startsWith('chrome://') ||
+        targetUrl.startsWith('devtools://')
+      ) {
+        if (params?.waitingForDebugger && childSessionId) {
+          try {
+            await sendCdp({ tabId, sessionId: childSessionId }, 'Runtime.runIfWaitingForDebugger');
+          } catch {}
+        }
+        break;
+      }
+
+      const childDebuggee = { tabId, sessionId: childSessionId };
+      await addEvent({
+        sessionId,
+        kind: 'target',
+        action: 'attached',
+        childSessionId,
+        targetId: info.targetId || '',
+        targetType: info.type || 'other',
+        url: truncateString(targetUrl, 1000),
+        title: truncateString(info.title || '', 300),
+        timestamp: Date.now(),
+      });
+      await incrementSessionCounts(sessionId, { targets: 1 });
+      onActivityLog?.({
+        level: 'info',
+        message: `Attached ${info.type || 'target'}: ${truncateString(targetUrl || info.targetId || childSessionId, 110)}`,
+        timestamp: Date.now(),
+      });
+
+      try {
+        await sendCdp(childDebuggee, 'Network.enable', {
+          maxTotalBufferSize: 50000000,
+          maxResourceBufferSize: 5000000,
+        });
+      } catch {}
+      try {
+        await sendCdp(childDebuggee, 'Runtime.enable');
+      } catch {}
+      try {
+        await sendCdp(childDebuggee, 'Debugger.enable');
+        await sendCdp(childDebuggee, 'Debugger.setSkipAllPauses', { skip: true });
+      } catch {}
+
+      if (info.type === 'iframe') {
+        try {
+          await sendCdp(childDebuggee, 'Page.enable');
+        } catch {}
+        try {
+          await sendCdp(childDebuggee, 'DOM.enable');
+        } catch {}
+        if (active.options?.mainHooks) {
+          try {
+            const hookSource = await loadTaggedMainHooksSource();
+            await sendCdp(childDebuggee, 'Page.addScriptToEvaluateOnNewDocument', { source: hookSource });
+          } catch {}
+        }
+      }
+
+      if (params?.waitingForDebugger) {
+        try {
+          await sendCdp(childDebuggee, 'Runtime.runIfWaitingForDebugger');
+        } catch {}
+      }
+
+      onTelemetryChange?.(sessionId);
+      break;
+    }
+
     case 'Page.frameNavigated': {
+      // Only update top-level session URL/host for the main page target (never OOPIFs)
+      if (source.sessionId) break;
       const frame = params?.frame;
       if (frame && !frame.parentId && frame.url && !frame.url.startsWith('about:')) {
         const nextHost = sanitizeHostname(getHostname(frame.url) || active.hostname);
@@ -402,6 +519,7 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
     }
 
     case 'Page.navigatedWithinDocument': {
+      if (source.sessionId) break;
       const nextUrl = params?.url;
       if (nextUrl && (!active.mainFrameId || params.frameId === active.mainFrameId)) {
         const nextHost = sanitizeHostname(getHostname(nextUrl) || active.hostname);
@@ -416,10 +534,89 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
       break;
     }
 
-    case 'Debugger.scriptParsed': {
-      const scriptId = params?.scriptId;
+    case 'Network.webSocketCreated': {
+      const scopedReqId = scopeId(source.sessionId, params?.requestId || '');
       const url = params?.url || '';
-      if (!scriptId) break;
+      await addEvent({
+        sessionId,
+        kind: 'ws',
+        wsEvent: 'created',
+        requestId: scopedReqId,
+        targetSessionId: source.sessionId || null,
+        url: truncateString(url, 1000),
+        initiator: flattenInitiator(params?.initiator),
+        timestamp: Date.now(),
+      });
+      onActivityLog?.({
+        level: 'info',
+        message: `WebSocket: ${truncateString(url, 120)}`,
+        timestamp: Date.now(),
+      });
+      onTelemetryChange?.(sessionId);
+      break;
+    }
+
+    case 'Network.webSocketClosed': {
+      const scopedReqId = scopeId(source.sessionId, params?.requestId || '');
+      await addEvent({
+        sessionId,
+        kind: 'ws',
+        wsEvent: 'closed',
+        requestId: scopedReqId,
+        targetSessionId: source.sessionId || null,
+        timestamp: Date.now(),
+      });
+      break;
+    }
+
+    case 'Network.webSocketFrameSent':
+    case 'Network.webSocketFrameReceived': {
+      const updated = await incrementSessionCounts(sessionId, { wsFrames: 1 });
+      if ((updated?.counts?.wsFrames || 0) > MAX_WS_FRAMES_PER_SESSION) break;
+      const scopedReqId = scopeId(source.sessionId, params?.requestId || '');
+      const resp = params?.response || {};
+      const opcode = resp.opcode ?? 1;
+      const isBinary = opcode === 2;
+      const rawData = typeof resp.payloadData === 'string' ? resp.payloadData : '';
+      await addEvent({
+        sessionId,
+        kind: 'ws',
+        wsEvent: method === 'Network.webSocketFrameSent' ? 'frame_sent' : 'frame_received',
+        requestId: scopedReqId,
+        targetSessionId: source.sessionId || null,
+        opcode,
+        binary: isBinary,
+        length: rawData.length,
+        payload: isBinary ? `[binary ${rawData.length} bytes]` : truncateString(rawData, 4000),
+        timestamp: Date.now(),
+      });
+      onTelemetryChange?.(sessionId);
+      break;
+    }
+
+    case 'Network.eventSourceMessageReceived': {
+      const updated = await incrementSessionCounts(sessionId, { wsFrames: 1 });
+      if ((updated?.counts?.wsFrames || 0) > MAX_WS_FRAMES_PER_SESSION) break;
+      const scopedReqId = scopeId(source.sessionId, params?.requestId || '');
+      await addEvent({
+        sessionId,
+        kind: 'sse',
+        wsEvent: 'sse_message',
+        requestId: scopedReqId,
+        targetSessionId: source.sessionId || null,
+        eventName: truncateString(params?.eventName || 'message', 120),
+        eventId: truncateString(params?.eventId || '', 120),
+        payload: truncateString(params?.data || '', 4000),
+        timestamp: Date.now(),
+      });
+      onTelemetryChange?.(sessionId);
+      break;
+    }
+
+    case 'Debugger.scriptParsed': {
+      const rawScriptId = params?.scriptId;
+      const url = params?.url || '';
+      if (!rawScriptId) break;
       if (
         url.startsWith('chrome-extension://') ||
         url.startsWith('chrome://') ||
@@ -432,7 +629,7 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
 
       let sourceRes;
       try {
-        sourceRes = await sendCdp(tabId, 'Debugger.getScriptSource', { scriptId });
+        sourceRes = await sendCdp(debuggee, 'Debugger.getScriptSource', { scriptId: rawScriptId });
       } catch {
         break;
       }
@@ -465,11 +662,15 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
         !isBlob &&
         Boolean(docUrlBase && scriptUrlBase === docUrlBase) &&
         ((params.startLine || 0) > 0 || (params.startColumn || 0) > 0 || !/\.(m?js|cjs)(\?|$)/i.test(url));
+      const obfuscation = analyzeScriptObfuscation(scriptSource);
+      const scopedScriptId = scopeId(source.sessionId, rawScriptId);
 
       await putScript({
-        key: `${sessionId}:${scriptId}`,
+        key: `${sessionId}:${scopedScriptId}`,
         sessionId,
-        scriptId,
+        scriptId: scopedScriptId,
+        rawScriptId,
+        targetSessionId: source.sessionId || null,
         url,
         hash,
         isInline,
@@ -483,6 +684,8 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
         endLine: params.endLine ?? 0,
         endColumn: params.endColumn ?? 0,
         sourceMapURL: params.sourceMapURL || '',
+        obfuscationScore: obfuscation.score,
+        obfuscationSignals: obfuscation.signals,
         timestamp: Date.now(),
       });
 
@@ -501,6 +704,7 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
         sessionId,
         kind: 'console',
         level,
+        targetSessionId: source.sessionId || null,
         timestamp: params?.timestamp ? Math.round(params.timestamp) : Date.now(),
         text,
         args: argsPreview,
@@ -537,6 +741,7 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
         sessionId,
         kind: 'exception',
         level: 'error',
+        targetSessionId: source.sessionId || null,
         timestamp: params?.timestamp ? Math.round(params.timestamp) : Date.now(),
         text,
         stackFrames,
@@ -560,9 +765,18 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
   }
 }
 
-async function handleNetworkEvent(active, method, params, onTelemetryChange, onActivityLog) {
-  const { sessionId, tabId, options } = active;
-  const reqId = params.requestId;
+async function handleNetworkEvent(
+  active,
+  source,
+  method,
+  params,
+  rawReqId,
+  scopedReqId,
+  onTelemetryChange,
+  onActivityLog,
+) {
+  const { sessionId, options } = active;
+  const debuggee = makeDebuggee(source);
   const maxBodyBytes = Math.max(1, Number(options?.maxBodyMb) || 3) * 1024 * 1024;
   const skipBinaryMedia = options?.skipBinaryMedia !== false;
 
@@ -570,9 +784,9 @@ async function handleNetworkEvent(active, method, params, onTelemetryChange, onA
     case 'Network.requestWillBeSent': {
       const isRedirect = Boolean(params.redirectResponse);
       if (isRedirect) {
-        const existing = await getRequest(sessionId, reqId);
+        const existing = await getRequest(sessionId, scopedReqId);
         if (existing) {
-          const redirectKey = `${sessionId}:${reqId}:redirect:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`;
+          const redirectKey = `${sessionId}:${scopedReqId}:redirect:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`;
           await putRequest({
             ...existing,
             key: redirectKey,
@@ -593,15 +807,27 @@ async function handleNetworkEvent(active, method, params, onTelemetryChange, onA
       const thirdParty = isThirdParty(url, active.hostname);
       const initiator = flattenInitiator(params.initiator);
       const tags = classifyRequestTags({ url, mimeType: '', resourceType, isThirdParty: thirdParty });
-      const postData = extractPostData(params.request);
+      let postData = extractPostData(params.request);
+      if (params.request?.hasPostData && !postData && !isRedirect) {
+        try {
+          const postRes = await sendCdp(debuggee, 'Network.getRequestPostData', { requestId: rawReqId });
+          if (typeof postRes?.postData === 'string' && postRes.postData.length > 0) {
+            postData = truncateString(postRes.postData, MAX_POST_DATA_CHARS);
+          }
+        } catch {
+          // Request may no longer hold buffer
+        }
+      }
 
-      await upsertRequest(sessionId, reqId, (prev, key) => {
+      await upsertRequest(sessionId, scopedReqId, (prev, key) => {
         // On redirect, start the new hop clean without inheriting previous leg status/headers/body
         const base = isRedirect ? null : prev;
         return {
           key,
           sessionId,
-          requestId: reqId,
+          requestId: scopedReqId,
+          rawRequestId: rawReqId,
+          targetSessionId: source.sessionId || null,
           frameId: params.frameId || null,
           documentURL: params.documentURL || '',
           url,
@@ -613,6 +839,7 @@ async function handleNetworkEvent(active, method, params, onTelemetryChange, onA
           protocol: base?.protocol || '',
           requestHeaders: { ...(params.request?.headers || {}), ...(base?.requestHeadersExtra || {}) },
           requestHeadersExtra: base?.requestHeadersExtra || {},
+          hasPostData: Boolean(params.request?.hasPostData),
           postData,
           responseHeaders: base?.responseHeaders || {},
           responseHeadersExtra: base?.responseHeadersExtra || {},
@@ -627,6 +854,7 @@ async function handleNetworkEvent(active, method, params, onTelemetryChange, onA
           initiator,
           isThirdParty: thirdParty,
           isMainDocument:
+            !source.sessionId &&
             resourceType === 'Document' &&
             (!active.mainFrameId || params.frameId === active.mainFrameId),
           tags,
@@ -647,13 +875,15 @@ async function handleNetworkEvent(active, method, params, onTelemetryChange, onA
     }
 
     case 'Network.requestWillBeSentExtraInfo': {
-      await upsertRequest(sessionId, reqId, (prev, key) => {
+      await upsertRequest(sessionId, scopedReqId, (prev, key) => {
         const extra = params.headers || {};
         if (!prev) {
           return {
             key,
             sessionId,
-            requestId: reqId,
+            requestId: scopedReqId,
+            rawRequestId: rawReqId,
+            targetSessionId: source.sessionId || null,
             requestHeaders: extra,
             requestHeadersExtra: extra,
             responseHeaders: {},
@@ -671,7 +901,7 @@ async function handleNetworkEvent(active, method, params, onTelemetryChange, onA
 
     case 'Network.responseReceived': {
       const resp = params.response || {};
-      await upsertRequest(sessionId, reqId, (prev, key) => {
+      await upsertRequest(sessionId, scopedReqId, (prev, key) => {
         const url = resp.url || prev?.url || '';
         const mimeType = resp.mimeType || prev?.mimeType || '';
         const resourceType = params.type || prev?.resourceType || 'Other';
@@ -679,10 +909,18 @@ async function handleNetworkEvent(active, method, params, onTelemetryChange, onA
         const tags = classifyRequestTags({ url, mimeType, resourceType, isThirdParty: thirdParty });
         const isMainDoc =
           prev?.isMainDocument ||
-          (resourceType === 'Document' && (!active.mainFrameId || params.frameId === active.mainFrameId));
+          (!source.sessionId &&
+            resourceType === 'Document' &&
+            (!active.mainFrameId || params.frameId === active.mainFrameId));
 
         return {
-          ...(prev || { key, sessionId, requestId: reqId }),
+          ...(prev || {
+            key,
+            sessionId,
+            requestId: scopedReqId,
+            rawRequestId: rawReqId,
+            targetSessionId: source.sessionId || null,
+          }),
           url,
           resourceType,
           mimeType,
@@ -704,13 +942,15 @@ async function handleNetworkEvent(active, method, params, onTelemetryChange, onA
     }
 
     case 'Network.responseReceivedExtraInfo': {
-      await upsertRequest(sessionId, reqId, (prev, key) => {
+      await upsertRequest(sessionId, scopedReqId, (prev, key) => {
         const extra = params.headers || {};
         if (!prev) {
           return {
             key,
             sessionId,
-            requestId: reqId,
+            requestId: scopedReqId,
+            rawRequestId: rawReqId,
+            targetSessionId: source.sessionId || null,
             requestHeaders: {},
             requestHeadersExtra: {},
             responseHeaders: extra,
@@ -727,7 +967,7 @@ async function handleNetworkEvent(active, method, params, onTelemetryChange, onA
     }
 
     case 'Network.loadingFinished': {
-      const req = await getRequest(sessionId, reqId);
+      const req = await getRequest(sessionId, scopedReqId);
       if (!req) return;
 
       if (
@@ -737,7 +977,7 @@ async function handleNetworkEvent(active, method, params, onTelemetryChange, onA
         req.status === 204 ||
         req.status === 304
       ) {
-        await upsertRequest(sessionId, reqId, (prev) =>
+        await upsertRequest(sessionId, scopedReqId, (prev) =>
           prev
             ? {
                 ...prev,
@@ -762,7 +1002,7 @@ async function handleNetworkEvent(active, method, params, onTelemetryChange, onA
         });
 
       if (!allowCapture) {
-        await upsertRequest(sessionId, reqId, (prev) =>
+        await upsertRequest(sessionId, scopedReqId, (prev) =>
           prev
             ? {
                 ...prev,
@@ -778,9 +1018,9 @@ async function handleNetworkEvent(active, method, params, onTelemetryChange, onA
       // Guardrail 2: Fetch response body immediately in loadingFinished before eviction
       let bodyResult;
       try {
-        bodyResult = await sendCdp(tabId, 'Network.getResponseBody', { requestId: reqId });
+        bodyResult = await sendCdp(debuggee, 'Network.getResponseBody', { requestId: rawReqId });
       } catch (err) {
-        await upsertRequest(sessionId, reqId, (prev) =>
+        await upsertRequest(sessionId, scopedReqId, (prev) =>
           prev
             ? {
                 ...prev,
@@ -799,7 +1039,7 @@ async function handleNetworkEvent(active, method, params, onTelemetryChange, onA
       const effectiveLimit = isFirstMainDoc ? Math.max(maxBodyBytes, 10 * 1024 * 1024) : maxBodyBytes;
 
       if (bytes.byteLength > effectiveLimit) {
-        await upsertRequest(sessionId, reqId, (prev) =>
+        await upsertRequest(sessionId, scopedReqId, (prev) =>
           prev
             ? {
                 ...prev,
@@ -839,7 +1079,7 @@ async function handleNetworkEvent(active, method, params, onTelemetryChange, onA
         await patchActiveSession(sessionId, (cur) => ({ ...cur, hasInitialHtml: true }));
       }
 
-      await upsertRequest(sessionId, reqId, (prev) =>
+      await upsertRequest(sessionId, scopedReqId, (prev) =>
         prev
           ? {
               ...prev,
@@ -870,8 +1110,14 @@ async function handleNetworkEvent(active, method, params, onTelemetryChange, onA
     }
 
     case 'Network.loadingFailed': {
-      await upsertRequest(sessionId, reqId, (prev, key) => ({
-        ...(prev || { key, sessionId, requestId: reqId }),
+      await upsertRequest(sessionId, scopedReqId, (prev, key) => ({
+        ...(prev || {
+          key,
+          sessionId,
+          requestId: scopedReqId,
+          rawRequestId: rawReqId,
+          targetSessionId: source.sessionId || null,
+        }),
         failed: true,
         canceled: Boolean(params.canceled),
         errorText: truncateString(params.errorText || 'Failed', 300),

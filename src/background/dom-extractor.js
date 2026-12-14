@@ -1,8 +1,27 @@
-import { truncateString } from '../shared/util.js';
-import { addSnapshot, addEventsBulk, updateSession, incrementSessionCounts } from '../shared/db.js';
+import { base64ToBytes, sha256Hex, truncateString } from '../shared/util.js';
+import {
+  addSnapshot,
+  addEventsBulk,
+  getSessionScripts,
+  putBodyIfAbsent,
+  updateSession,
+  incrementSessionCounts,
+} from '../shared/db.js';
 import { sendCdp } from './cdp-collector.js';
 
 const INTERNAL_SOURCE_PREFIX = '__devtools_re_collector_internal__/';
+const CLICK_LISTENER_TYPES = new Set([
+  'click',
+  'mousedown',
+  'mouseup',
+  'pointerdown',
+  'touchstart',
+  'auxclick',
+  'contextmenu',
+  'beforeunload',
+  'unload',
+]);
+const OVERLAY_CSS_PROP_RE = /^(?:position|z-index|display|overflow(?:-[xy])?)$/i;
 
 const RENDERED_HTML_EXPRESSION = `(() => {
   const MAX_DEPTH = 64;
@@ -184,6 +203,30 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
     return el.getAttribute?.('class') || '';
   }
 
+  function readScrollState(el) {
+    if (!el) return null;
+    const cs = globalThis.getComputedStyle(el);
+    return {
+      overflow: cs.overflow || '',
+      overflowX: cs.overflowX || '',
+      overflowY: cs.overflowY || '',
+      position: cs.position || '',
+      height: cs.height || '',
+      touchAction: cs.touchAction || '',
+      pointerEvents: cs.pointerEvents || '',
+      inlineStyle: trunc(el.getAttribute?.('style') || '', 300),
+    };
+  }
+
+  const htmlScroll = readScrollState(document.documentElement);
+  const bodyScroll = readScrollState(document.body);
+  const isOverflowLocked = (s) => Boolean(s && (s.overflow === 'hidden' || s.overflowY === 'hidden' || s.position === 'fixed'));
+  const scrollLock = {
+    locked: isOverflowLocked(htmlScroll) || isOverflowLocked(bodyScroll),
+    html: htmlScroll,
+    body: bodyScroll,
+  };
+
   function buildSelector(el) {
     if (!el || el.nodeType !== 1) return '';
     if (el.id) {
@@ -363,6 +406,7 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
     matchCount: topCandidates.length,
     totalRawMatches: matches.length,
     viewport: { width: vw, height: vh },
+    scrollLock,
     candidates: topCandidates,
   };
 })()
@@ -527,7 +571,7 @@ const GLOBALS_DIFF_EXPRESSION = `(() => {
 })()
 //# sourceURL=${INTERNAL_SOURCE_PREFIX}globals-diff.js`;
 
-const STORAGE_DUMP_EXPRESSION = `(() => {
+const STORAGE_DUMP_EXPRESSION = `(async () => {
   function dumpArea(area) {
     const items = {};
     try {
@@ -542,10 +586,109 @@ const STORAGE_DUMP_EXPRESSION = `(() => {
       return { accessible: false, error: String(err?.message || err), count: 0, items: {} };
     }
   }
+
+  function inspectIdbStores(name, version) {
+    return new Promise((resolve) => {
+      let done = false;
+      const timer = globalThis.setTimeout(() => {
+        if (!done) {
+          done = true;
+          resolve({ name, version: version ?? null, stores: [], timedOut: true });
+        }
+      }, 250);
+      try {
+        const req = globalThis.indexedDB.open(name);
+        req.onsuccess = () => {
+          globalThis.clearTimeout(timer);
+          if (done) {
+            try { req.result?.close(); } catch {}
+            return;
+          }
+          done = true;
+          const db = req.result;
+          const stores = db ? Array.from(db.objectStoreNames || []) : [];
+          try { db?.close(); } catch {}
+          resolve({ name, version: db?.version ?? version ?? null, stores });
+        };
+        req.onerror = () => {
+          globalThis.clearTimeout(timer);
+          if (!done) {
+            done = true;
+            resolve({ name, version: version ?? null, stores: [], error: String(req.error?.message || 'open failed') });
+          }
+        };
+        req.onblocked = () => {
+          globalThis.clearTimeout(timer);
+          if (!done) {
+            done = true;
+            resolve({ name, version: version ?? null, stores: [], blocked: true });
+          }
+        };
+      } catch (err) {
+        globalThis.clearTimeout(timer);
+        if (!done) {
+          done = true;
+          resolve({ name, version: version ?? null, stores: [], error: String(err?.message || err) });
+        }
+      }
+    });
+  }
+
+  async function collectAsyncMeta() {
+    const out = { indexedDB: [], caches: [], serviceWorkers: [] };
+    try {
+      if (globalThis.indexedDB && typeof globalThis.indexedDB.databases === 'function') {
+        const dbs = (await globalThis.indexedDB.databases()).slice(0, 25);
+        out.indexedDB = await Promise.all(dbs.map((d) => inspectIdbStores(d.name, d.version)));
+      }
+    } catch {}
+
+    try {
+      if (globalThis.caches && typeof globalThis.caches.keys === 'function') {
+        const names = (await globalThis.caches.keys()).slice(0, 15);
+        for (const name of names) {
+          try {
+            const cache = await globalThis.caches.open(name);
+            const reqs = await cache.keys();
+            out.caches.push({
+              name,
+              count: reqs.length,
+              sampleUrls: reqs.slice(0, 30).map((r) => String(r.url || '').slice(0, 300)),
+            });
+          } catch {}
+        }
+      }
+    } catch {}
+
+    try {
+      if (globalThis.navigator?.serviceWorker?.getRegistrations) {
+        const regs = await globalThis.navigator.serviceWorker.getRegistrations();
+        out.serviceWorkers = regs.slice(0, 20).map((r) => ({
+          scope: r.scope || '',
+          activeScriptURL: r.active?.scriptURL || '',
+          activeState: r.active?.state || '',
+          waitingScriptURL: r.waiting?.scriptURL || '',
+          installingScriptURL: r.installing?.scriptURL || '',
+          updateViaCache: r.updateViaCache || '',
+        }));
+      }
+    } catch {}
+
+    return out;
+  }
+
+  const asyncMeta = await Promise.race([
+    collectAsyncMeta(),
+    new Promise((resolve) =>
+      globalThis.setTimeout(() => resolve({ indexedDB: [], caches: [], serviceWorkers: [], timedOut: true }), 1500),
+    ),
+  ]);
+
   return {
     origin: globalThis.location?.origin || '',
     localStorage: dumpArea(globalThis.localStorage),
     sessionStorage: dumpArea(globalThis.sessionStorage),
+    ...asyncMeta,
   };
 })()
 //# sourceURL=${INTERNAL_SOURCE_PREFIX}storage-dump.js`;
@@ -558,12 +701,12 @@ const DRAIN_HOOKS_EXPRESSION = `(() => {
 })()
 //# sourceURL=${INTERNAL_SOURCE_PREFIX}drain-hooks.js`;
 
-async function evalValue(tabId, expression, fallback = null) {
+async function evalValue(tabId, expression, fallback = null, { awaitPromise = false } = {}) {
   try {
     const res = await sendCdp(tabId, 'Runtime.evaluate', {
       expression,
       returnByValue: true,
-      awaitPromise: false,
+      awaitPromise,
     });
     if (res?.exceptionDetails) {
       return {
@@ -580,11 +723,189 @@ async function evalValue(tabId, expression, fallback = null) {
   }
 }
 
+async function releaseObject(tabId, objectId) {
+  if (!objectId) return;
+  try {
+    await sendCdp(tabId, 'Runtime.releaseObject', { objectId });
+  } catch {
+    // ignore
+  }
+}
+
+async function inspectListenersForObject(tabId, objectId, scriptUrlById) {
+  if (!objectId) return [];
+  try {
+    const res = await sendCdp(tabId, 'DOMDebugger.getEventListeners', {
+      objectId,
+      depth: 1,
+      pierce: false,
+    });
+    return (res?.listeners || []).map((l) => ({
+      type: l.type || '',
+      useCapture: Boolean(l.useCapture),
+      passive: Boolean(l.passive),
+      once: Boolean(l.once),
+      scriptId: l.scriptId || '',
+      scriptUrl: scriptUrlById.get(l.scriptId) || scriptUrlById.get(String(l.scriptId || '')) || '',
+      lineNumber: typeof l.lineNumber === 'number' ? l.lineNumber : null,
+      columnNumber: typeof l.columnNumber === 'number' ? l.columnNumber : null,
+      handlerPreview: truncateString(l.handler?.description || l.originalHandler?.description || '', 240),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+async function inspectGlobalClickListeners(tabId, scriptUrlById) {
+  const results = [];
+  for (const [targetName, expr] of [
+    ['document', `document\n//# sourceURL=${INTERNAL_SOURCE_PREFIX}ref-doc.js`],
+    ['globalThis', `globalThis\n//# sourceURL=${INTERNAL_SOURCE_PREFIX}ref-global.js`],
+  ]) {
+    let objectId = null;
+    try {
+      const evalRes = await sendCdp(tabId, 'Runtime.evaluate', {
+        expression: expr,
+        returnByValue: false,
+      });
+      objectId = evalRes?.result?.objectId || null;
+      if (!objectId) continue;
+      const listeners = await inspectListenersForObject(tabId, objectId, scriptUrlById);
+      for (const l of listeners) {
+        if (CLICK_LISTENER_TYPES.has(l.type)) {
+          results.push({ target: targetName, ...l });
+        }
+      }
+    } catch {
+      // ignore
+    } finally {
+      await releaseObject(tabId, objectId);
+    }
+  }
+  return results.slice(0, 60);
+}
+
+function filterOverlayCssProperties(cssStyle) {
+  if (!cssStyle || !Array.isArray(cssStyle.cssProperties)) return {};
+  const out = {};
+  for (const prop of cssStyle.cssProperties) {
+    if (prop?.name && OVERLAY_CSS_PROP_RE.test(prop.name) && prop.value !== undefined) {
+      out[prop.name] = truncateString(prop.value, 160);
+    }
+  }
+  return out;
+}
+
+async function enrichTopOverlayCandidates(tabId, candidates, scriptUrlById) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return;
+
+  let cssEnabled = false;
+  try {
+    await sendCdp(tabId, 'CSS.enable');
+    cssEnabled = true;
+  } catch {
+    cssEnabled = false;
+  }
+
+  let enrichedCount = 0;
+  for (const cand of candidates) {
+    if (enrichedCount >= 10) break;
+    if (cand.inShadowDom || !cand.selector) continue;
+    enrichedCount += 1;
+
+    let objectId = null;
+    try {
+      const evalRes = await sendCdp(tabId, 'Runtime.evaluate', {
+        expression: `document.querySelector(${JSON.stringify(cand.selector)})\n//# sourceURL=${INTERNAL_SOURCE_PREFIX}query-overlay.js`,
+        returnByValue: false,
+      });
+      objectId = evalRes?.result?.objectId || null;
+      if (!objectId) continue;
+
+      const listeners = await inspectListenersForObject(tabId, objectId, scriptUrlById);
+      if (listeners.length > 0) {
+        cand.eventListeners = listeners.slice(0, 15);
+      }
+
+      if (cssEnabled) {
+        try {
+          const nodeRes = await sendCdp(tabId, 'DOM.requestNode', { objectId });
+          if (nodeRes?.nodeId) {
+            const matched = await sendCdp(tabId, 'CSS.getMatchedStylesForNode', { nodeId: nodeRes.nodeId });
+            const rules = [];
+            const inlineProps = filterOverlayCssProperties(matched?.inlineStyle);
+            if (Object.keys(inlineProps).length > 0) {
+              rules.push({ origin: 'inline', selector: 'element.style', properties: inlineProps });
+            }
+            for (const entry of matched?.matchedCSSRules || []) {
+              if (rules.length >= 10) break;
+              const props = filterOverlayCssProperties(entry.rule?.style);
+              if (Object.keys(props).length === 0) continue;
+              rules.push({
+                origin: entry.rule?.origin || 'regular',
+                selector: truncateString(entry.rule?.selectorList?.text || '', 200),
+                properties: props,
+              });
+            }
+            if (rules.length > 0) {
+              cand.matchedOverlayRules = rules;
+            }
+          }
+        } catch {
+          // ignore per-node CSS errors
+        }
+      }
+    } catch {
+      // ignore per-candidate errors
+    } finally {
+      await releaseObject(tabId, objectId);
+    }
+  }
+}
+
+async function captureViewportScreenshot(tabId) {
+  let format = 'webp';
+  let dataBase64 = '';
+  try {
+    const res = await sendCdp(tabId, 'Page.captureScreenshot', { format: 'webp', quality: 80 });
+    dataBase64 = res?.data || '';
+  } catch {
+    try {
+      format = 'png';
+      const res = await sendCdp(tabId, 'Page.captureScreenshot', { format: 'png' });
+      dataBase64 = res?.data || '';
+    } catch {
+      return null;
+    }
+  }
+  if (!dataBase64) return null;
+
+  const bytes = base64ToBytes(dataBase64);
+  if (bytes.byteLength === 0) return null;
+  const hash = await sha256Hex(bytes);
+  const mimeType = format === 'webp' ? 'image/webp' : 'image/png';
+  await putBodyIfAbsent({
+    hash,
+    ext: format,
+    mimeType,
+    isText: false,
+    size: bytes.byteLength,
+    content: bytes,
+    createdAt: Date.now(),
+  });
+  return {
+    hash,
+    ext: format,
+    size: bytes.byteLength,
+  };
+}
+
 /**
  * Capture pierced CDP DOM tree, rendered HTML (Shadow DOM + iframe markers),
- * overlay/ad candidates, window globals diff, storage dump, and optional MAIN-world hooks buffer.
+ * overlay/ad candidates + listeners/matched CSS + scroll-lock, viewport screenshot,
+ * window globals diff, extended storage dump, and optional MAIN-world hooks buffer.
  */
-export async function captureDomAndRuntimeSnapshot({ tabId, sessionId, trigger = 'manual' }) {
+export async function captureDomAndRuntimeSnapshot({ tabId, sessionId, trigger = 'manual', options = {} }) {
   const capturedAt = Date.now();
 
   let cdpTree = null;
@@ -612,8 +933,26 @@ export async function captureDomAndRuntimeSnapshot({ tabId, sessionId, trigger =
   const overlays = await evalValue(tabId, OVERLAY_SCAN_EXPRESSION, {
     scannedCount: 0,
     matchCount: 0,
+    scrollLock: { locked: false },
     candidates: [],
   });
+
+  // Build scriptId -> URL lookup from captured scripts for listener attribution
+  const scriptUrlById = new Map();
+  try {
+    const scripts = await getSessionScripts(sessionId);
+    for (const sc of scripts) {
+      if (sc.scriptId && sc.url) scriptUrlById.set(sc.scriptId, sc.url);
+      if (sc.rawScriptId && sc.url) scriptUrlById.set(sc.rawScriptId, sc.url);
+    }
+  } catch {
+    // ignore
+  }
+
+  if (overlays && typeof overlays === 'object') {
+    overlays.globalClickListeners = await inspectGlobalClickListeners(tabId, scriptUrlById);
+    await enrichTopOverlayCandidates(tabId, overlays.candidates, scriptUrlById);
+  }
 
   const globals = await evalValue(tabId, GLOBALS_DIFF_EXPRESSION, {
     count: 0,
@@ -633,16 +972,29 @@ export async function captureDomAndRuntimeSnapshot({ tabId, sessionId, trigger =
     }
   }
 
-  const webStorage = await evalValue(tabId, STORAGE_DUMP_EXPRESSION, {
-    origin: '',
-    localStorage: { accessible: false, count: 0, items: {} },
-    sessionStorage: { accessible: false, count: 0, items: {} },
-  });
+  const webStorage = await evalValue(
+    tabId,
+    STORAGE_DUMP_EXPRESSION,
+    {
+      origin: '',
+      localStorage: { accessible: false, count: 0, items: {} },
+      sessionStorage: { accessible: false, count: 0, items: {} },
+      indexedDB: [],
+      caches: [],
+      serviceWorkers: [],
+    },
+    { awaitPromise: true },
+  );
 
   const storage = {
     cookies,
     ...webStorage,
   };
+
+  let screenshot = null;
+  if (options?.captureScreenshot !== false) {
+    screenshot = await captureViewportScreenshot(tabId);
+  }
 
   // Drain optional MAIN-world hooks ring buffer if enabled on page
   const hookDrain = await evalValue(tabId, DRAIN_HOOKS_EXPRESSION, { active: false, events: [], dropped: 0 });
@@ -679,6 +1031,9 @@ export async function captureDomAndRuntimeSnapshot({ tabId, sessionId, trigger =
     overlays,
     globals,
     storage,
+    screenshotHash: screenshot?.hash || null,
+    screenshotExt: screenshot?.ext || null,
+    screenshotSize: screenshot?.size || null,
   };
 
   await addSnapshot(snapshotRecord);
@@ -702,6 +1057,7 @@ export async function captureDomAndRuntimeSnapshot({ tabId, sessionId, trigger =
     overlayCount: overlays?.matchCount ?? overlays?.candidates?.length ?? 0,
     globalCount: globals?.count ?? globals?.globals?.length ?? 0,
     cookieCount: cookies.length,
+    screenshotSize: screenshot?.size ?? 0,
     hookEventsDrained: hookDrain?.events?.length ?? 0,
     hookDropped: hookDrain?.dropped ?? 0,
   };

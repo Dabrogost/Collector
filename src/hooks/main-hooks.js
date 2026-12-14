@@ -6,13 +6,15 @@
   } catch {}
   if (globalThis[HOOK_SYMBOL]) return;
 
-  const MAX_BUFFER = 2000;
+  const MAX_BUFFER = 4000;
   const MAX_STR = 1000;
   const OVERLAY_KEYWORD_RE =
     /(?:^|[^a-z0-9])(ad|ads|adunit|adslot|advert|advertisement|banner|sponsor|modal|backdrop|popup|popunder|interstitial|paywall|consent|gdpr|dialog)(?:[^a-z0-9]|$)/i;
+  const TIMER_KEYWORD_RE = /(?:ad|block|detect|bait|overlay|modal|paywall|check)/i;
   const DECORATIVE_TAGS = new Set(['img', 'svg', 'path', 'use', 'g', 'span', 'yt-icon']);
 
   const buffer = [];
+  const timerDedupe = new Map();
   let dropped = 0;
 
   function trunc(val, max = MAX_STR) {
@@ -231,6 +233,131 @@
             method,
             url: trunc(url, MAX_STR),
             async: isAsync,
+            stack: captureCallerStack(2),
+          });
+        } catch {}
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    });
+  }
+
+  // 7. window.open popunder/redirect trap wrapper
+  if (typeof globalThis.open === 'function') {
+    const origOpen = globalThis.open;
+    globalThis.open = new Proxy(origOpen, {
+      apply(target, thisArg, argArray) {
+        try {
+          pushEvent('hook', 'window_open', {
+            url: trunc(argArray[0] ?? '', MAX_STR),
+            target: trunc(argArray[1] ?? '', 120),
+            features: trunc(argArray[2] ?? '', 240),
+            stack: captureCallerStack(2),
+          });
+        } catch {}
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    });
+  }
+
+  // 8. setInterval & targeted setTimeout wrappers (deduplicated per delay + top stack frame)
+  function allowTimerEvent(kind, delay, topFrame) {
+    const key = `${kind}:${delay}:${topFrame}`;
+    const count = timerDedupe.get(key) || 0;
+    if (count >= 3) return false;
+    timerDedupe.set(key, count + 1);
+    return true;
+  }
+
+  if (typeof globalThis.setInterval === 'function') {
+    const origSetInterval = globalThis.setInterval;
+    globalThis.setInterval = new Proxy(origSetInterval, {
+      apply(target, thisArg, argArray) {
+        try {
+          const fn = argArray[0];
+          const delay = Number(argArray[1]) || 0;
+          const stack = captureCallerStack(2);
+          if (allowTimerEvent('interval', delay, stack[0] || '')) {
+            const callbackType = typeof fn === 'function' ? 'function' : typeof fn;
+            const callbackPreview = trunc(
+              typeof fn === 'function' ? Function.prototype.toString.call(fn) : String(fn ?? ''),
+              300,
+            );
+            pushEvent('hook', 'set_interval', {
+              delay,
+              callbackType,
+              callbackPreview,
+              stack,
+            });
+          }
+        } catch {}
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    });
+  }
+
+  if (typeof globalThis.setTimeout === 'function') {
+    const origSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = new Proxy(origSetTimeout, {
+      apply(target, thisArg, argArray) {
+        try {
+          const fn = argArray[0];
+          const delay = Number(argArray[1]) || 0;
+          const isStringEval = typeof fn === 'string';
+          const callbackPreview = trunc(
+            typeof fn === 'function' ? Function.prototype.toString.call(fn) : String(fn ?? ''),
+            300,
+          );
+          const stack = captureCallerStack(2);
+          const matchesKeyword =
+            delay >= 500 && (TIMER_KEYWORD_RE.test(callbackPreview) || TIMER_KEYWORD_RE.test(stack.join(' ')));
+          if ((isStringEval || matchesKeyword) && allowTimerEvent('timeout', delay, stack[0] || '')) {
+            pushEvent('hook', 'set_timeout', {
+              delay,
+              callbackType: typeof fn,
+              callbackPreview,
+              stack,
+            });
+          }
+        } catch {}
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    });
+  }
+
+  // 9. WebAssembly.instantiate & instantiateStreaming wrappers
+  if (globalThis.WebAssembly && typeof globalThis.WebAssembly.instantiate === 'function') {
+    const origWasmInst = globalThis.WebAssembly.instantiate;
+    globalThis.WebAssembly.instantiate = new Proxy(origWasmInst, {
+      apply(target, thisArg, argArray) {
+        try {
+          const bufOrMod = argArray[0];
+          const importObj = argArray[1];
+          const byteLength =
+            bufOrMod && typeof bufOrMod.byteLength === 'number' ? bufOrMod.byteLength : null;
+          pushEvent('hook', 'wasm_instantiate', {
+            api: 'instantiate',
+            byteLength,
+            importModules:
+              importObj && typeof importObj === 'object' ? Object.keys(importObj).slice(0, 30) : [],
+            stack: captureCallerStack(2),
+          });
+        } catch {}
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    });
+  }
+
+  if (globalThis.WebAssembly && typeof globalThis.WebAssembly.instantiateStreaming === 'function') {
+    const origWasmStream = globalThis.WebAssembly.instantiateStreaming;
+    globalThis.WebAssembly.instantiateStreaming = new Proxy(origWasmStream, {
+      apply(target, thisArg, argArray) {
+        try {
+          const importObj = argArray[1];
+          pushEvent('hook', 'wasm_instantiate', {
+            api: 'instantiateStreaming',
+            byteLength: null,
+            importModules:
+              importObj && typeof importObj === 'object' ? Object.keys(importObj).slice(0, 30) : [],
             stack: captureCallerStack(2),
           });
         } catch {}

@@ -8,6 +8,7 @@ import {
   inferExtension,
   classifyRequestTags,
   isMediaOrManifestRequest,
+  analyzeScriptObfuscation,
 } from '../src/shared/classify.js';
 
 describe('classify.js', () => {
@@ -137,5 +138,23 @@ describe('classify.js', () => {
       resourceType: 'Fetch',
     });
     assert.ok(playbackTags.includes('media-api'));
+  });
+
+  it('detects script obfuscation signals and computes bounded score', () => {
+    const clean = analyzeScriptObfuscation('export function hello() { return "world"; }');
+    assert.equal(clean.score, 0);
+    assert.deepEqual(clean.signals, []);
+
+    const obf = analyzeScriptObfuscation(
+      'var _0x1a2b,_0x3c4d,_0x5e6f,_0x7a8b,_0x9c0d,_0x1111;debugger;' +
+        'eval(atob("YWxlcnQoMSk="));' +
+        '\\x61\\x62\\x63\\x64\\x65'.repeat(6),
+    );
+    assert.ok(obf.score >= 60);
+    assert.ok(obf.signals.includes('hex_identifiers'));
+    assert.ok(obf.signals.includes('encoded_escapes'));
+    assert.ok(obf.signals.includes('dynamic_eval'));
+    assert.ok(obf.signals.includes('string_decoding'));
+    assert.ok(obf.signals.includes('anti_debug_statement'));
   });
 });

@@ -192,6 +192,8 @@ export async function incrementSessionCounts(sessionId, delta) {
       consoleErrors: 0,
       snapshots: 0,
       mutations: 0,
+      wsFrames: 0,
+      targets: 0,
       ...(existing.counts || {}),
     };
     for (const [k, v] of Object.entries(delta || {})) {
@@ -429,12 +431,14 @@ export async function deleteSession(sessionId) {
         try {
           const reqStore = tx.objectStore('requests');
           const scriptStore = tx.objectStore('scripts');
+          const snapshotStore = tx.objectStore('snapshots');
           const bodiesStore = tx.objectStore('bodies');
 
           let remainingRequests = null;
           let remainingScripts = null;
+          let remainingSnapshots = null;
           let allBodyKeys = null;
-          let pendingReads = 3;
+          let pendingReads = 4;
 
           const finishGc = () => {
             try {
@@ -444,6 +448,9 @@ export async function deleteSession(sessionId) {
               }
               for (const s of remainingScripts || []) {
                 if (s.hash) referenced.add(s.hash);
+              }
+              for (const snap of remainingSnapshots || []) {
+                if (snap.screenshotHash) referenced.add(snap.screenshotHash);
               }
               for (const hash of allBodyKeys || []) {
                 if (!referenced.has(hash)) {
@@ -466,6 +473,13 @@ export async function deleteSession(sessionId) {
           const sReq = scriptStore.getAll();
           sReq.onsuccess = () => {
             remainingScripts = sReq.result || [];
+            pendingReads -= 1;
+            if (pendingReads === 0) finishGc();
+          };
+
+          const snapReq = snapshotStore.getAll();
+          snapReq.onsuccess = () => {
+            remainingSnapshots = snapReq.result || [];
             pendingReads -= 1;
             if (pendingReads === 0) finishGc();
           };
@@ -562,6 +576,9 @@ export async function loadFullSessionData(sessionId) {
   }
   for (const s of scripts) {
     if (s.hash) hashes.push(s.hash);
+  }
+  if (latestSnapshot?.screenshotHash) {
+    hashes.push(latestSnapshot.screenshotHash);
   }
 
   const bodiesByHash = await getBodiesByHashes(hashes);

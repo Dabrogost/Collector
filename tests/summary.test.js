@@ -186,6 +186,9 @@ describe('summary.js & bundle layout', () => {
       'tags',
       'initiatorStack',
       'bodyHash',
+      'hasPostData',
+      'postDataSize',
+      'targetSessionId',
     ]);
   });
 
@@ -229,5 +232,86 @@ describe('summary.js & bundle layout', () => {
     });
     assert.match(md, /https:\/\/www\.youtube\.com\/s\/player\/base\.js:444:12/);
     assert.doesNotMatch(md, /mnjggcdmjocbbbhaepdhchncahnbgone/);
+  });
+
+  it('collapses repeated media endpoints, flags obfuscated scripts, includes Sections 9-10, and exports screenshot/ws/targets', () => {
+    const richData = {
+      ...sampleData,
+      requests: [
+        ...sampleData.requests,
+        {
+          requestId: 'req-chunk-1',
+          url: 'https://cdn.stream.net/videoplayback?range=0-100',
+          method: 'POST',
+          status: 200,
+          resourceType: 'Fetch',
+          mimeType: 'application/octet-stream',
+          isThirdParty: true,
+          tags: ['xhr/fetch', 'media-api'],
+          initiator: { type: 'script', url: 'https://video.example.com/player.js', lineNumber: 12, stack: [] },
+        },
+        {
+          requestId: 'req-chunk-2',
+          url: 'https://cdn.stream.net/videoplayback?range=101-200',
+          method: 'POST',
+          status: 200,
+          resourceType: 'Fetch',
+          mimeType: 'application/octet-stream',
+          isThirdParty: true,
+          tags: ['xhr/fetch', 'media-api'],
+          initiator: { type: 'script', url: 'https://video.example.com/player.js', lineNumber: 12, stack: [] },
+        },
+      ],
+      bodiesByHash: new Map([
+        ...sampleData.bodiesByHash,
+        ['shot1111222233334444555566667777888899990000aaaabbbbccccddddeeee', { hash: 'shot1111222233334444555566667777888899990000aaaabbbbccccddddeeee', ext: 'webp', content: new Uint8Array([1, 2, 3]), size: 3 }],
+      ]),
+      scripts: [
+        ...sampleData.scripts,
+        {
+          scriptId: 'sc-obf',
+          url: 'https://ads.doubleclick.net/obf.js',
+          hash: 'cccc1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222',
+          length: 5000,
+          obfuscationScore: 75,
+          obfuscationSignals: ['hex_identifiers', 'encoded_escapes', 'dynamic_eval'],
+        },
+      ],
+      events: [
+        ...sampleData.events,
+        { sessionId: 'sess_sum_1', kind: 'target', action: 'attached', childSessionId: 'child-1', targetType: 'iframe', url: 'https://ads.doubleclick.net/frame.html', timestamp: 1700000003200 },
+        { sessionId: 'sess_sum_1', kind: 'ws', wsEvent: 'created', requestId: 'ws-1', url: 'wss://live.example.com/ws', timestamp: 1700000003300 },
+        { sessionId: 'sess_sum_1', kind: 'ws', wsEvent: 'frame_received', requestId: 'ws-1', opcode: 1, payload: '{"ad":true}', timestamp: 1700000003400 },
+        { sessionId: 'sess_sum_1', kind: 'hook', hookType: 'set_interval', data: { delay: 1000 }, timestamp: 1700000003500 },
+        { sessionId: 'sess_sum_1', kind: 'hook', hookType: 'window_open', data: { url: 'https://pop.example/' }, timestamp: 1700000003600 },
+      ],
+      latestSnapshot: {
+        ...sampleData.latestSnapshot,
+        screenshotHash: 'shot1111222233334444555566667777888899990000aaaabbbbccccddddeeee',
+        screenshotExt: 'webp',
+        overlays: {
+          ...sampleData.latestSnapshot.overlays,
+          scrollLock: { locked: true, html: { overflow: 'hidden' }, body: { overflow: 'hidden' } },
+          globalClickListeners: [{ target: 'document', type: 'click', scriptUrl: 'https://ads.doubleclick.net/pop.js' }],
+        },
+      },
+    };
+
+    const md = generateSummaryMarkdown(richData);
+    assert.match(md, /\| 2 \| POST \| 200 \| xhr\/fetch, media-api \| `https:\/\/cdn\.stream\.net\/videoplayback/);
+    assert.match(md, /### Flagged Obfuscated Scripts/);
+    assert.match(md, /\| 75 \| hex_identifiers, encoded_escapes, dynamic_eval \|/);
+    assert.match(md, /## 9\. Child Targets, WebSockets & SSE/);
+    assert.match(md, /wss:\/\/live\.example\.com\/ws/);
+    assert.match(md, /## 10\. Ad-Block Filter & Scriptlet Leads/);
+    assert.match(md, /\|\|ads\.doubleclick\.net\^/);
+    assert.match(md, /example\.com##html,body:style\(overflow: auto !important\)/);
+    assert.match(md, /no-setInterval-if/);
+    assert.match(md, /no-window-open-if/);
+
+    const bundle = buildBundleFiles(richData);
+    assert.ok(bundle.files.has('dom/screenshot.webp'));
+    assert.ok(bundle.files.has('network/websockets.jsonl'));
+    assert.ok(bundle.files.has('runtime/targets.json'));
   });
 });

@@ -47,6 +47,12 @@ export function buildBundleFiles({
 
   const files = new Map();
 
+  const wsEvents = events.filter((e) => e.kind === 'ws' || e.kind === 'sse');
+  const targetEvents = events.filter((e) => e.kind === 'target');
+  const hasScreenshot = Boolean(
+    latestSnapshot?.screenshotHash && bodiesByHash.get(latestSnapshot.screenshotHash),
+  );
+
   // 1. meta.json
   const meta = {
     id: session?.id || '',
@@ -69,6 +75,9 @@ export function buildBundleFiles({
       scripts: scripts.length,
       consoleEvents: events.filter((e) => e.kind === 'console' || e.kind === 'exception').length,
       mutationEvents: events.filter((e) => e.kind === 'mutation' || e.kind === 'hook').length,
+      wsEvents: wsEvents.length,
+      childTargets: targetEvents.length,
+      hasScreenshot,
       snapshots: session?.counts?.snapshots ?? (latestSnapshot ? 1 : 0),
     },
   };
@@ -100,6 +109,12 @@ export function buildBundleFiles({
     files.set('dom/mutations.jsonl', jsonl ? `${jsonl}\n` : '');
   }
 
+  if (hasScreenshot) {
+    const shotBody = bodiesByHash.get(latestSnapshot.screenshotHash);
+    const shotExt = sanitizePathSegment(latestSnapshot.screenshotExt || shotBody.ext || 'webp', 8);
+    files.set(`dom/screenshot.${shotExt}`, shotBody.content);
+  }
+
   // 4. network/*
   const har = buildHar({ session, requests, bodiesByHash });
   files.set('network/requests.har', JSON.stringify(har, null, 2));
@@ -120,10 +135,18 @@ export function buildBundleFiles({
         tags: Array.isArray(r.tags) ? r.tags : [],
         initiatorStack: r.initiator?.stack || [],
         bodyHash: r.bodyHash || null,
+        hasPostData: Boolean(r.hasPostData || r.postData),
+        postDataSize: r.postData ? r.postData.length : 0,
+        targetSessionId: r.targetSessionId || null,
       }),
     )
     .join('\n');
   files.set('network/requests.jsonl', requestsJsonl ? `${requestsJsonl}\n` : '');
+
+  if (wsEvents.length > 0) {
+    const wsJsonl = wsEvents.map((e) => JSON.stringify(e)).join('\n');
+    files.set('network/websockets.jsonl', `${wsJsonl}\n`);
+  }
 
   // network/bodies/<sha256-prefix-12>.<ext>
   const writtenBodyFiles = new Map(); // filename -> full hash (collision guard)
@@ -179,6 +202,9 @@ export function buildBundleFiles({
       length: sc.length ?? 0,
       executionContextId: sc.executionContextId ?? null,
       sourceMapURL: sc.sourceMapURL || '',
+      obfuscationScore: sc.obfuscationScore ?? 0,
+      obfuscationSignals: Array.isArray(sc.obfuscationSignals) ? sc.obfuscationSignals : [],
+      targetSessionId: sc.targetSessionId || null,
     });
   }
   files.set('scripts/index.json', JSON.stringify(scriptIndex, null, 2));
@@ -192,6 +218,9 @@ export function buildBundleFiles({
     'runtime/storage.json',
     JSON.stringify(latestSnapshot?.storage ?? { cookies: [], localStorage: {}, sessionStorage: {} }, null, 2),
   );
+  if (targetEvents.length > 0) {
+    files.set('runtime/targets.json', JSON.stringify(targetEvents, null, 2));
+  }
 
   return {
     rootFolderName,

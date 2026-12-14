@@ -1,15 +1,15 @@
 # DevTools RE & Ad-Block Collector
 
-Chrome Manifest V3 extension that captures Chrome DevTools Protocol (CDP) network, script, DOM/Shadow DOM, and runtime telemetry for the active tab and exports a structured per-site artifact bundle for reverse engineering and ad-block rule development.
+Chrome Manifest V3 extension that captures Chrome DevTools Protocol (CDP) network, script, child-target (OOPIF/worker), DOM/Shadow DOM, and runtime telemetry for the active tab and exports a structured per-site artifact bundle for reverse engineering and ad-block rule development.
 
 ## What It Captures
 
-- **Network & Bodies:** CDP requests/headers/initiators, HAR 1.2, `requests.jsonl`, and immediate SHA-256 deduplicated body capture (skips binary/media segments by default while keeping `.m3u8`/`.mpd` manifests).
-- **Scripts:** Parsed script sources via `Debugger.getScriptSource` (including inline, `eval`, and `blob:` scripts) with `Debugger.setSkipAllPauses({ skip: true })` to bypass `debugger;` loops.
-- **DOM & Overlays:** Initial document HTML, pierced CDP DOM tree, serialized rendered HTML with Shadow DOM and iframe markers, and cosmetic/overlay element candidates.
-- **Runtime & Storage:** Console logs/exceptions, non-native `window` globals diff, cookies, `localStorage`, and `sessionStorage`.
-- **Optional MAIN-World Hooks (off by default):** Non-enumerable `Symbol` ring buffer logging dynamic DOM insertions, `JSON.parse` (>2 KB), `eval`/`Function`, `fetch`, and `XMLHttpRequest.open`.
-- **RE Brief:** Auto-generated `summary.md` highlighting third-party domains, media/manifest endpoints, top script initiators, dynamic scripts, overlays, globals, and console errors.
+- **Network, WebSockets & POST Payloads:** CDP requests/headers/initiators, `Network.getRequestPostData` payloads, HAR 1.2, `requests.jsonl`, `websockets.jsonl` (WS/SSE frames), and immediate SHA-256 deduplicated body capture (skips binary/media segments by default while keeping `.m3u8`/`.mpd` manifests).
+- **Scripts & Obfuscation Triage:** Parsed script sources via `Debugger.getScriptSource` (including inline, `eval`, and `blob:` scripts) across the main tab, cross-origin iframes (OOPIFs), and workers, with `Debugger.setSkipAllPauses({ skip: true })` to bypass `debugger;` loops and obfuscation scoring in `scripts/index.json`.
+- **DOM, Overlays, Listeners & Screenshots:** Initial document HTML, pierced CDP DOM tree, serialized rendered HTML with Shadow DOM/template/iframe markers, overlay/ad candidates with matched CSS rules, `DOMDebugger.getEventListeners` click/popunder listeners, `html`/`body` scroll-lock status, and viewport screenshots (`dom/screenshot.webp`).
+- **Runtime & Storage:** Console logs/exceptions, non-native `window` globals diff, cookies, `localStorage`, `sessionStorage`, `indexedDB` databases/stores, Cache Storage, and Service Worker registrations.
+- **Optional MAIN-World Hooks (off by default):** Non-enumerable `Symbol` ring buffer logging dynamic DOM insertions, `JSON.parse` (>2 KB), `eval`/`Function`, `fetch`, `XMLHttpRequest.open`, `window.open`, `setInterval`/targeted `setTimeout`, and `WebAssembly.instantiate`.
+- **RE & Ad-Block Brief:** Auto-generated `summary.md` highlighting third-party domains, collapsed media/manifest endpoints, top script initiators, dynamic/obfuscated scripts, overlays, OOPIFs/WebSockets, globals, console errors, and starter network/cosmetic/scriptlet filter leads.
 
 ## Build & Test
 
@@ -49,7 +49,7 @@ google-chrome --silent-debugger-extension-api
 
 - **Reload & Record:** Attaches CDP (and optional MAIN-world hooks) before reloading the active tab from byte 0.
 - **Start Recording:** Attaches CDP to the already-loaded active tab.
-- **Snapshot DOM:** Captures rendered DOM, CDP tree, overlays, globals diff, storage, and hook events on demand.
+- **Snapshot DOM:** Captures rendered DOM, CDP tree, overlays/listeners/CSS, screenshot, globals diff, extended storage, and hook events on demand.
 - **Stop:** Takes a final snapshot, detaches the debugger, and persists the session in IndexedDB.
 - **Export:** Click **Folder** to write directly to a chosen root directory (File System Access API) or **ZIP** to download an archive.
 
@@ -64,10 +64,12 @@ google-chrome --silent-debugger-extension-api
 │   ├── rendered.html
 │   ├── cdp-tree.json
 │   ├── overlays.json
+│   ├── screenshot.webp       # captured when screenshot option is enabled
 │   └── mutations.jsonl       # included when MAIN-world hooks are enabled
 ├── network/
 │   ├── requests.har
 │   ├── requests.jsonl
+│   ├── websockets.jsonl      # included when WebSocket or SSE frames are captured
 │   └── bodies/<sha256-12>.<ext>
 ├── scripts/
 │   ├── index.json
@@ -75,5 +77,6 @@ google-chrome --silent-debugger-extension-api
 └── runtime/
     ├── console.jsonl
     ├── globals.json
-    └── storage.json
+    ├── storage.json
+    └── targets.json          # included when OOPIFs or workers are attached
 ```
