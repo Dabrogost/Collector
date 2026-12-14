@@ -1,0 +1,386 @@
+import { formatDuration, formatSessionTimestamp } from '../shared/util.js';
+import { getSetting, setSetting } from '../shared/db.js';
+import {
+  pickExportDirectory,
+  getSavedExportDirectory,
+  verifyDirectoryPermission,
+  exportSessionToFolder,
+  exportSessionToZip,
+} from './exporter.js';
+
+const UI_OPTIONS_KEY = 'uiOptions';
+const PANEL_PORT_NAME = 're-collector-panel';
+
+const el = {
+  statusBadge: document.getElementById('status-badge'),
+  targetUrl: document.getElementById('target-url'),
+  errorBanner: document.getElementById('error-banner'),
+  errorText: document.getElementById('error-text'),
+  btnDismissError: document.getElementById('btn-dismiss-error'),
+  btnStart: document.getElementById('btn-start'),
+  btnReloadStart: document.getElementById('btn-reload-start'),
+  btnSnapshot: document.getElementById('btn-snapshot'),
+  btnStop: document.getElementById('btn-stop'),
+  statRequests: document.getElementById('stat-requests'),
+  stat3p: document.getElementById('stat-3p'),
+  statBodies: document.getElementById('stat-bodies'),
+  statScripts: document.getElementById('stat-scripts'),
+  statErrors: document.getElementById('stat-errors'),
+  statSnapshots: document.getElementById('stat-snapshots'),
+  optMainHooks: document.getElementById('opt-main-hooks'),
+  optSkipBinary: document.getElementById('opt-skip-binary'),
+  optMaxBodyMb: document.getElementById('opt-max-body-mb'),
+  btnPickFolder: document.getElementById('btn-pick-folder'),
+  exportFolderLabel: document.getElementById('export-folder-label'),
+  activityLog: document.getElementById('activity-log'),
+  btnClearLog: document.getElementById('btn-clear-log'),
+  sessionsCount: document.getElementById('sessions-count'),
+  sessionsList: document.getElementById('sessions-list'),
+  btnClearAll: document.getElementById('btn-clear-all'),
+};
+
+let panelPort = null;
+let currentState = 'idle';
+let clearAllConfirmUntil = 0;
+
+function showError(msg) {
+  el.errorText.textContent = String(msg || 'Unknown error');
+  el.errorBanner.hidden = false;
+}
+
+function hideError() {
+  el.errorBanner.hidden = true;
+  el.errorText.textContent = '';
+}
+
+function appendLog(message, level = 'info', timestamp = Date.now()) {
+  const li = document.createElement('li');
+  if (level === 'warn') li.className = 'log-warn';
+  if (level === 'error') li.className = 'log-error';
+  const timeStr = new Date(timestamp).toLocaleTimeString([], {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  li.textContent = `[${timeStr}] ${message}`;
+  el.activityLog.prepend(li);
+  while (el.activityLog.children.length > 50) {
+    el.activityLog.lastElementChild.remove();
+  }
+}
+
+function readOptionsFromDom() {
+  const mb = Number.parseInt(el.optMaxBodyMb.value, 10);
+  return {
+    mainHooks: Boolean(el.optMainHooks.checked),
+    skipBinaryMedia: Boolean(el.optSkipBinary.checked),
+    maxBodyMb: Number.isFinite(mb) ? Math.min(50, Math.max(1, mb)) : 3,
+  };
+}
+
+async function saveOptionsToDb() {
+  await setSetting(UI_OPTIONS_KEY, readOptionsFromDom());
+}
+
+async function loadOptionsFromDb() {
+  const saved = await getSetting(UI_OPTIONS_KEY, null);
+  if (saved && typeof saved === 'object') {
+    el.optMainHooks.checked = Boolean(saved.mainHooks);
+    el.optSkipBinary.checked = saved.skipBinaryMedia !== false;
+    el.optMaxBodyMb.value = String(saved.maxBodyMb || 3);
+  }
+}
+
+async function refreshFolderLabel() {
+  try {
+    const handle = await getSavedExportDirectory();
+    if (!handle) {
+      el.exportFolderLabel.textContent = 'None selected (ZIP fallback ready)';
+      return;
+    }
+    const granted = await verifyDirectoryPermission(handle, false);
+    el.exportFolderLabel.textContent = granted
+      ? `Folder: ${handle.name} (ready)`
+      : `Folder: ${handle.name} (click Export to re-authorize)`;
+  } catch {
+    el.exportFolderLabel.textContent = 'None selected (ZIP fallback ready)';
+  }
+}
+
+function renderStatus({ recordingState, activeSession, session }) {
+  currentState = recordingState || 'idle';
+  const isRecording = currentState === 'recording';
+  const isBusy = currentState === 'starting' || currentState === 'stopping';
+
+  el.statusBadge.textContent = currentState.toUpperCase();
+  el.statusBadge.className = `badge ${
+    isRecording ? 'badge-recording' : isBusy ? 'badge-busy' : 'badge-idle'
+  }`;
+
+  el.btnStart.disabled = currentState !== 'idle';
+  el.btnReloadStart.disabled = currentState !== 'idle';
+  el.btnSnapshot.disabled = !isRecording;
+  el.btnStop.disabled = !isRecording;
+
+  el.optMainHooks.disabled = currentState !== 'idle';
+  el.optSkipBinary.disabled = currentState !== 'idle';
+  el.optMaxBodyMb.disabled = currentState !== 'idle';
+
+  const target = session?.url || activeSession?.url || '';
+  el.targetUrl.textContent = target || 'No active capture';
+  el.targetUrl.title = target;
+
+  const counts = session?.counts || {};
+  el.statRequests.textContent = String(counts.requests ?? 0);
+  el.stat3p.textContent = String(counts.thirdPartyRequests ?? 0);
+  el.statBodies.textContent = String(counts.bodies ?? 0);
+  el.statScripts.textContent = String(counts.scripts ?? 0);
+  el.statErrors.textContent = String(counts.consoleErrors ?? 0);
+  el.statSnapshots.textContent = String(counts.snapshots ?? 0);
+}
+
+async function sendSwMessage(payload) {
+  const res = await chrome.runtime.sendMessage(payload);
+  if (!res || !res.ok) {
+    throw new Error(res?.error || 'Background request failed');
+  }
+  return res;
+}
+
+async function refreshSessions() {
+  try {
+    const { sessions } = await sendSwMessage({ type: 'GET_SESSIONS' });
+    el.sessionsCount.textContent = String(sessions.length);
+    el.sessionsList.textContent = '';
+
+    if (sessions.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state';
+      empty.textContent = 'No saved sessions yet.';
+      el.sessionsList.appendChild(empty);
+      return;
+    }
+
+    for (const sess of sessions) {
+      const card = document.createElement('div');
+      card.className = 'session-card';
+
+      const top = document.createElement('div');
+      top.className = 'session-top';
+
+      const host = document.createElement('span');
+      host.className = 'session-host';
+      host.textContent = sess.hostname || 'unknown-host';
+      host.title = sess.url || '';
+
+      const time = document.createElement('span');
+      time.className = 'session-time';
+      time.textContent = formatSessionTimestamp(sess.startedAt || Date.now());
+
+      top.append(host, time);
+
+      const meta = document.createElement('div');
+      meta.className = 'session-meta';
+      const c = sess.counts || {};
+      const dur = sess.endedAt && sess.startedAt ? formatDuration(sess.endedAt - sess.startedAt) : sess.status;
+      meta.textContent = `${c.requests ?? 0} req (${c.thirdPartyRequests ?? 0} 3P) · ${c.bodies ?? 0} bodies · ${c.scripts ?? 0} js · ${dur}`;
+
+      const actions = document.createElement('div');
+      actions.className = 'session-actions';
+
+      const btnFolder = document.createElement('button');
+      btnFolder.type = 'button';
+      btnFolder.className = 'btn btn-sm btn-accent';
+      btnFolder.textContent = 'Folder';
+      btnFolder.addEventListener('click', async () => {
+        hideError();
+        btnFolder.disabled = true;
+        try {
+          const info = await exportSessionToFolder(sess.id);
+          await refreshFolderLabel();
+          appendLog(`Exported ${info.fileCount} files to ${info.folderName}/${info.relativePath}`);
+        } catch (err) {
+          showError(err.message);
+          appendLog(`Folder export failed: ${err.message}`, 'error');
+        } finally {
+          btnFolder.disabled = false;
+        }
+      });
+
+      const btnZip = document.createElement('button');
+      btnZip.type = 'button';
+      btnZip.className = 'btn btn-sm';
+      btnZip.textContent = 'ZIP';
+      btnZip.addEventListener('click', async () => {
+        hideError();
+        btnZip.disabled = true;
+        try {
+          const info = await exportSessionToZip(sess.id);
+          appendLog(`Downloaded ${info.filename} (${info.fileCount} files)`);
+        } catch (err) {
+          showError(err.message);
+          appendLog(`ZIP export failed: ${err.message}`, 'error');
+        } finally {
+          btnZip.disabled = false;
+        }
+      });
+
+      const btnDel = document.createElement('button');
+      btnDel.type = 'button';
+      btnDel.className = 'btn btn-sm btn-danger-outline';
+      btnDel.textContent = 'Delete';
+      btnDel.disabled = sess.status === 'recording';
+      btnDel.addEventListener('click', async () => {
+        hideError();
+        btnDel.disabled = true;
+        try {
+          await sendSwMessage({ type: 'DELETE_SESSION', sessionId: sess.id });
+          await refreshSessions();
+        } catch (err) {
+          showError(err.message);
+          btnDel.disabled = false;
+        }
+      });
+
+      actions.append(btnFolder, btnZip, btnDel);
+      card.append(top, meta, actions);
+      el.sessionsList.appendChild(card);
+    }
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+function connectKeepAlivePort() {
+  if (panelPort) return;
+  panelPort = chrome.runtime.connect({ name: PANEL_PORT_NAME });
+  panelPort.onMessage.addListener((msg) => {
+    if (!msg) return;
+    if (msg.type === 'STATUS_UPDATE') {
+      const wasRecording = currentState === 'recording';
+      renderStatus(msg);
+      if (wasRecording && msg.recordingState === 'idle') {
+        refreshSessions();
+      }
+    } else if (msg.type === 'ACTIVITY_LOG' && msg.entry) {
+      appendLog(msg.entry.message, msg.entry.level, msg.entry.timestamp);
+    }
+  });
+  panelPort.onDisconnect.addListener(() => {
+    panelPort = null;
+    setTimeout(connectKeepAlivePort, 1000);
+  });
+}
+
+async function handleStart(reload) {
+  hideError();
+  try {
+    const options = readOptionsFromDom();
+    await saveOptionsToDb();
+    await sendSwMessage({ type: 'START_RECORDING', reload, options });
+    const status = await sendSwMessage({ type: 'GET_STATUS' });
+    renderStatus(status);
+    await refreshSessions();
+  } catch (err) {
+    showError(err.message);
+    appendLog(err.message, 'error');
+  }
+}
+
+el.btnStart.addEventListener('click', () => handleStart(false));
+el.btnReloadStart.addEventListener('click', () => handleStart(true));
+
+el.btnSnapshot.addEventListener('click', async () => {
+  hideError();
+  el.btnSnapshot.disabled = true;
+  try {
+    await sendSwMessage({ type: 'TAKE_SNAPSHOT' });
+    const status = await sendSwMessage({ type: 'GET_STATUS' });
+    renderStatus(status);
+  } catch (err) {
+    showError(err.message);
+    appendLog(`Snapshot failed: ${err.message}`, 'error');
+  } finally {
+    if (currentState === 'recording') {
+      el.btnSnapshot.disabled = false;
+    }
+  }
+});
+
+el.btnStop.addEventListener('click', async () => {
+  hideError();
+  el.btnStop.disabled = true;
+  el.btnSnapshot.disabled = true;
+  try {
+    await sendSwMessage({ type: 'STOP_RECORDING' });
+    const status = await sendSwMessage({ type: 'GET_STATUS' });
+    renderStatus(status);
+    await refreshSessions();
+  } catch (err) {
+    showError(err.message);
+    appendLog(`Stop failed: ${err.message}`, 'error');
+  }
+});
+
+el.btnDismissError.addEventListener('click', hideError);
+el.btnClearLog.addEventListener('click', () => {
+  el.activityLog.textContent = '';
+});
+
+el.optMainHooks.addEventListener('change', saveOptionsToDb);
+el.optSkipBinary.addEventListener('change', saveOptionsToDb);
+el.optMaxBodyMb.addEventListener('change', saveOptionsToDb);
+
+el.btnPickFolder.addEventListener('click', async () => {
+  hideError();
+  try {
+    const handle = await pickExportDirectory();
+    await refreshFolderLabel();
+    appendLog(`Selected export folder: ${handle.name}`);
+  } catch (err) {
+    if (err?.name !== 'AbortError') {
+      showError(err.message);
+    }
+  }
+});
+
+el.btnClearAll.addEventListener('click', async () => {
+  hideError();
+  const now = Date.now();
+  if (now > clearAllConfirmUntil) {
+    clearAllConfirmUntil = now + 4000;
+    el.btnClearAll.textContent = 'Confirm Clear';
+    setTimeout(() => {
+      if (Date.now() >= clearAllConfirmUntil) {
+        el.btnClearAll.textContent = 'Clear All';
+      }
+    }, 4100);
+    return;
+  }
+
+  clearAllConfirmUntil = 0;
+  el.btnClearAll.textContent = 'Clear All';
+  try {
+    await sendSwMessage({ type: 'CLEAR_ALL_SESSIONS' });
+    await refreshSessions();
+    appendLog('Cleared all saved sessions.');
+  } catch (err) {
+    showError(err.message);
+  }
+});
+
+async function init() {
+  await loadOptionsFromDb();
+  await refreshFolderLabel();
+  connectKeepAlivePort();
+  try {
+    const status = await sendSwMessage({ type: 'GET_STATUS' });
+    renderStatus(status);
+  } catch (err) {
+    showError(err.message);
+  }
+  await refreshSessions();
+}
+
+init();

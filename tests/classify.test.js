@@ -1,0 +1,110 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  getHostname,
+  getRegistrableDomain,
+  isThirdParty,
+  shouldCaptureBody,
+  inferExtension,
+  classifyRequestTags,
+  isMediaOrManifestRequest,
+} from '../src/shared/classify.js';
+
+describe('classify.js', () => {
+  it('extracts hostnames including blob URLs and rejects non-network schemes', () => {
+    assert.equal(getHostname('https://CDN.Example.COM/app.js'), 'cdn.example.com');
+    assert.equal(getHostname('blob:https://player.example.org/1234-5678'), 'player.example.org');
+    assert.equal(getHostname('data:text/plain;base64,SGVsbG8='), '');
+    assert.equal(getHostname('about:blank'), '');
+    assert.equal(getHostname('not a url'), '');
+  });
+
+  it('computes registrable eTLD+1 domain heuristic', () => {
+    assert.equal(getRegistrableDomain('sub.a.example.com'), 'example.com');
+    assert.equal(getRegistrableDomain('cdn.media.bbc.co.uk'), 'bbc.co.uk');
+    assert.equal(getRegistrableDomain('127.0.0.1'), '127.0.0.1');
+    assert.equal(getRegistrableDomain('localhost'), 'localhost');
+  });
+
+  it('identifies first-party vs third-party requests', () => {
+    assert.equal(isThirdParty('https://cdn.example.com/main.js', 'www.example.com'), false);
+    assert.equal(isThirdParty('https://static.bbc.co.uk/a.js', 'www.bbc.co.uk'), false);
+    assert.equal(isThirdParty('https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js', 'www.example.com'), true);
+    assert.equal(isThirdParty('data:text/javascript,alert(1)', 'www.example.com'), false);
+  });
+
+  it('filters captured bodies according to MIME allowlist, media/binary blocklist, manifests, and size', () => {
+    assert.equal(
+      shouldCaptureBody({ url: 'https://a.com/app.js', mimeType: 'application/javascript; charset=utf-8', sizeBytes: 1024 }),
+      true,
+    );
+    assert.equal(
+      shouldCaptureBody({ url: 'https://a.com/master.m3u8?token=abc', mimeType: 'application/vnd.apple.mpegurl', sizeBytes: 2048 }),
+      true,
+    );
+    assert.equal(
+      shouldCaptureBody({ url: 'https://a.com/manifest.mpd', mimeType: 'application/dash+xml', sizeBytes: 2048 }),
+      true,
+    );
+    assert.equal(
+      shouldCaptureBody({ url: 'https://a.com/seg01.ts', mimeType: 'video/mp2t', sizeBytes: 50_000 }),
+      false,
+    );
+    assert.equal(
+      shouldCaptureBody({ url: 'https://a.com/font.woff2', mimeType: 'font/woff2', sizeBytes: 50_000 }),
+      false,
+    );
+    assert.equal(
+      shouldCaptureBody({ url: 'https://a.com/hero.webp', mimeType: 'image/webp', sizeBytes: 50_000 }),
+      false,
+    );
+    assert.equal(
+      shouldCaptureBody({ url: 'https://a.com/huge.js', mimeType: 'application/javascript', sizeBytes: 4 * 1024 * 1024 }),
+      false,
+    );
+    assert.equal(
+      shouldCaptureBody({
+        url: 'https://a.com/custom.bin',
+        mimeType: 'application/octet-stream',
+        sizeBytes: 1024,
+        skipBinaryMedia: false,
+      }),
+      true,
+    );
+  });
+
+  it('infers file extensions accurately', () => {
+    assert.equal(inferExtension('application/vnd.apple.mpegurl', 'https://cdn.example/live'), 'm3u8');
+    assert.equal(inferExtension('application/dash+xml', 'https://cdn.example/stream'), 'mpd');
+    assert.equal(inferExtension('application/json; charset=utf-8', 'https://api.example/config'), 'json');
+    assert.equal(inferExtension('text/javascript', 'https://cdn.example/a.js'), 'js');
+    assert.equal(inferExtension('text/html', 'https://example.com/'), 'html');
+  });
+
+  it('tags ad/tracker keywords, manifests, scripts, XHR/fetch, and media API endpoints', () => {
+    const adTags = classifyRequestTags({
+      url: 'https://securepubads.g.doubleclick.net/tag/js/gpt.js',
+      mimeType: 'application/javascript',
+      resourceType: 'Script',
+    });
+    assert.ok(adTags.includes('script'));
+    assert.ok(adTags.includes('ad/tracker-keyword'));
+
+    const mediaApiTags = classifyRequestTags({
+      url: 'https://api.example.com/v1/playback/playlist?id=99',
+      mimeType: 'application/json',
+      resourceType: 'Fetch',
+    });
+    assert.ok(mediaApiTags.includes('xhr/fetch'));
+    assert.ok(mediaApiTags.includes('media-api'));
+    assert.equal(isMediaOrManifestRequest({ url: 'https://api.example.com/v1/playback/playlist', tags: mediaApiTags }), true);
+
+    const hlsTags = classifyRequestTags({
+      url: 'https://cdn.example.com/hls/index.m3u8',
+      mimeType: 'application/vnd.apple.mpegurl',
+      resourceType: 'XHR',
+    });
+    assert.ok(hlsTags.includes('manifest'));
+    assert.equal(isMediaOrManifestRequest({ url: 'https://cdn.example.com/hls/index.m3u8', tags: hlsTags }), true);
+  });
+});

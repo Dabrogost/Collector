@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>DevTools RE Collector</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="header">
+      <div class="title-row">
+        <h1>RE &amp; Ad-Block Collector</h1>
+        <span id="status-badge" class="badge badge-idle" role="status" aria-live="polite">IDLE</span>
+      </div>
+      <div id="target-url" class="target-url" title="">No active capture</div>
+    </header>
+
+    <div id="error-banner" class="error-banner" role="alert" hidden>
+      <span id="error-text"></span>
+      <button id="btn-dismiss-error" type="button" class="btn-icon" aria-label="Dismiss error">✕</button>
+    </div>
+
+    <section class="panel controls-panel" aria-label="Session controls">
+      <div class="btn-grid">
+        <button id="btn-start" type="button" class="btn btn-primary">Start Recording</button>
+        <button id="btn-reload-start" type="button" class="btn btn-accent">Reload &amp; Record</button>
+        <button id="btn-snapshot" type="button" class="btn" disabled>Snapshot DOM</button>
+        <button id="btn-stop" type="button" class="btn btn-danger" disabled>Stop</button>
+      </div>
+    </section>
+
+    <section class="panel telemetry-panel" aria-label="Live telemetry">
+      <div class="section-head">
+        <h2>Live Telemetry</h2>
+      </div>
+      <div class="stat-grid">
+        <div class="stat-card">
+          <span class="stat-label">Requests</span>
+          <span id="stat-requests" class="stat-value">0</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">3P</span>
+          <span id="stat-3p" class="stat-value">0</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Bodies</span>
+          <span id="stat-bodies" class="stat-value">0</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Scripts</span>
+          <span id="stat-scripts" class="stat-value">0</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Errors</span>
+          <span id="stat-errors" class="stat-value">0</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Snapshots</span>
+          <span id="stat-snapshots" class="stat-value">0</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel options-panel" aria-label="Capture options">
+      <div class="section-head">
+        <h2>Options</h2>
+      </div>
+      <div class="options-list">
+        <label class="checkbox-row" for="opt-main-hooks">
+          <input id="opt-main-hooks" type="checkbox">
+          <span>Enable MAIN-world hooks <small>(may be detected by anti-tamper)</small></span>
+        </label>
+        <label class="checkbox-row" for="opt-skip-binary">
+          <input id="opt-skip-binary" type="checkbox" checked>
+          <span>Skip binary/media bodies <small>(keep .m3u8/.mpd)</small></span>
+        </label>
+        <div class="number-row">
+          <label for="opt-max-body-mb">Max body size (MB)</label>
+          <input id="opt-max-body-mb" type="number" min="1" max="50" step="1" value="3">
+        </div>
+        <div class="folder-row">
+          <button id="btn-pick-folder" type="button" class="btn btn-sm">Pick Export Folder</button>
+          <span id="export-folder-label" class="folder-label">None selected (ZIP fallback ready)</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel log-panel" aria-label="Activity log">
+      <div class="section-head">
+        <h2>Activity Log</h2>
+        <button id="btn-clear-log" type="button" class="btn-link">Clear</button>
+      </div>
+      <ul id="activity-log" class="activity-log"></ul>
+    </section>
+
+    <section class="panel sessions-panel" aria-label="Saved sessions">
+      <div class="section-head">
+        <h2>Saved Sessions (<span id="sessions-count">0</span>)</h2>
+        <button id="btn-clear-all" type="button" class="btn btn-sm btn-danger-outline">Clear All</button>
+      </div>
+      <div id="sessions-list" class="sessions-list"></div>
+    </section>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,34 @@
+# Dependencies & build output
+node_modules/
+dist/
+
+# Packed extensions & capture exports
+*.crx
+*.pem
+*.zip
+
+# Spec & agent files/directories
+spec.md
+SPEC.md
+AGENTS.md
+agents.md
+CLAUDE.md
+.agents/
+.agent/
+.claude/
+.cursor/
+.gemini/
+.codex/
+
+# Environment & logs
+.env
+.env.*
+*.log
+npm-debug.log*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

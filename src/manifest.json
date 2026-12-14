@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "DevTools RE & Ad-Block Collector",
+  "version": "1.0.0",
+  "description": "Captures CDP telemetry, DOM snapshots, scripts, and runtime state for ad-block development and reverse engineering.",
+  "permissions": [
+    "debugger",
+    "sidePanel",
+    "tabs",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background/sw.js",
+    "type": "module"
+  },
+  "side_panel": {
+    "default_path": "sidepanel/index.html"
+  },
+  "action": {
+    "default_title": "Open RE Collector"
+  }
+}
