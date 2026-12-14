@@ -5,6 +5,7 @@ import {
   listSessions,
   deleteSession,
   clearAllSessions,
+  reconcileStaleRecordingSessions,
 } from '../shared/db.js';
 import {
   attachAndStartCapture,
@@ -71,6 +72,8 @@ async function buildStatusPayload() {
       // ignore
     }
   }
+
+  await reconcileStaleRecordingSessions(active?.sessionId || null).catch(() => {});
 
   const session = active ? await getSession(active.sessionId) : null;
   return {
@@ -157,10 +160,10 @@ chrome.runtime.onStartup.addListener(async () => {
   } catch (err) {
     console.warn('setPanelBehavior failed onStartup:', err);
   }
-  // Clean up any leftover session lock from a browser restart
   await clearActiveSession();
   await setRecordingState('idle');
   await setBadge(false);
+  await reconcileStaleRecordingSessions(null).catch(() => {});
 });
 
 chrome.runtime.onConnect.addListener((port) => {
@@ -173,9 +176,15 @@ chrome.runtime.onConnect.addListener((port) => {
 });
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
-  handleCdpEvent(source, method, params, () => {
-    scheduleBroadcast();
-  }).catch((err) => {
+  handleCdpEvent(
+    source,
+    method,
+    params,
+    () => {
+      scheduleBroadcast();
+    },
+    emitActivityLog,
+  ).catch((err) => {
     console.warn(`CDP event error (${method}):`, err);
   });
 });
@@ -190,6 +199,13 @@ chrome.debugger.onDetach.addListener(async (source, reason) => {
     timestamp: Date.now(),
   });
   broadcastStatusNow();
+});
+
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
+  if (!changeInfo?.title) return;
+  const active = await getActiveSession();
+  if (!active || active.tabId !== tabId) return;
+  await updateSession(active.sessionId, (s) => (s ? { ...s, title: changeInfo.title } : null)).catch(() => {});
 });
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
@@ -225,7 +241,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
           await setRecordingState('starting');
           try {
-            const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+            let tab = null;
+            if (typeof message.tabId === 'number') {
+              tab = await chrome.tabs.get(message.tabId);
+            } else {
+              const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+              tab = tabs[0] || null;
+            }
             if (!tab || typeof tab.id !== 'number') {
               throw new Error('No active tab found in current window.');
             }
@@ -274,9 +296,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           });
           emitActivityLog({
             level: 'info',
-            message: result?.skipped
-              ? 'Snapshot stub invoked'
-              : `Captured DOM & runtime snapshot (${result.overlayCount ?? 0} overlays, ${result.globalCount ?? 0} globals)`,
+            message: `Captured DOM & runtime snapshot (${result.overlayCount ?? 0} overlays, ${result.globalCount ?? 0} globals)`,
             timestamp: Date.now(),
           });
           broadcastStatusNow();
@@ -328,6 +348,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }
 
         case 'GET_SESSIONS': {
+          const active = await getActiveSession();
+          await reconcileStaleRecordingSessions(active?.sessionId || null).catch(() => {});
           const sessions = await listSessions();
           sendResponse({ ok: true, sessions });
           return;

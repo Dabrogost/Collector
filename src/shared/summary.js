@@ -4,20 +4,47 @@ import { formatDuration, truncateString } from './util.js';
 function mdCell(val) {
   return String(val ?? '')
     .replace(/\|/g, '\\|')
+    .replace(/`/g, "'")
     .replace(/\r?\n/g, ' ')
     .trim();
+}
+
+function pickBestInitiatorFrame(req) {
+  const init = req?.initiator;
+  if (!init) return null;
+  const stack = Array.isArray(init.stack) ? init.stack : [];
+  for (const frame of stack) {
+    if (frame?.url && !frame.url.startsWith('chrome-extension://')) {
+      return frame;
+    }
+  }
+  if (init.url && !init.url.startsWith('chrome-extension://')) {
+    return {
+      url: init.url,
+      lineNumber: init.lineNumber,
+      columnNumber: init.columnNumber,
+    };
+  }
+  if (stack.length > 0 && stack[0]?.url) return stack[0];
+  if (init.url) {
+    return {
+      url: init.url,
+      lineNumber: init.lineNumber,
+      columnNumber: init.columnNumber,
+    };
+  }
+  return null;
 }
 
 function formatInitiatorLocation(req) {
   const init = req?.initiator;
   if (!init) return 'unknown';
-  const top = Array.isArray(init.stack) && init.stack.length > 0 ? init.stack[0] : null;
-  const url = top?.url || init.url || '';
-  if (!url) return init.type || 'other';
-  const line = top?.lineNumber ?? init.lineNumber;
-  const col = top?.columnNumber ?? init.columnNumber;
+  const best = pickBestInitiatorFrame(req);
+  if (!best?.url) return init.type || 'other';
+  const line = best.lineNumber;
+  const col = best.columnNumber;
   const loc = line !== null && line !== undefined ? `:${line}${col !== null && col !== undefined ? `:${col}` : ''}` : '';
-  return `${url}${loc}`;
+  return `${best.url}${loc}`;
 }
 
 function formatStackTop(frames) {
@@ -130,7 +157,7 @@ export function generateSummaryMarkdown({
       req.resourceType === 'Fetch' ||
       (req.tags || []).includes('xhr/fetch');
     if (!req.isThirdParty && !isXhrFetch) continue;
-    const initUrl = req.initiator?.stack?.[0]?.url || req.initiator?.url || '';
+    const initUrl = pickBestInitiatorFrame(req)?.url || '';
     if (!initUrl) continue;
     let stat = initiatorMap.get(initUrl);
     if (!stat) {
@@ -210,7 +237,8 @@ export function generateSummaryMarkdown({
       lines.push('');
       for (const item of items.slice(0, 40)) {
         const ctor = item.ctor ? ` (${item.ctor})` : '';
-        lines.push(`- \`${item.key}\`${ctor}: \`${mdCell(truncateString(JSON.stringify(item.preview), 120))}\``);
+        const previewStr = item.preview === undefined ? 'undefined' : JSON.stringify(item.preview);
+        lines.push(`- \`${item.key}\`${ctor}: \`${mdCell(truncateString(previewStr, 120))}\``);
       }
       if (items.length > 40) {
         lines.push(`- _...and ${items.length - 40} more_`);

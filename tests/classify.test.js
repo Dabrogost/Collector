@@ -106,5 +106,36 @@ describe('classify.js', () => {
     });
     assert.ok(hlsTags.includes('manifest'));
     assert.equal(isMediaOrManifestRequest({ url: 'https://cdn.example.com/hls/index.m3u8', tags: hlsTags }), true);
+
+    // Regression: XHR 204 beacons with text/html MIME or ?video_id= query params must not be tagged document/media-api
+    const qoeTags = classifyRequestTags({
+      url: 'https://www.youtube.com/api/stats/qoe?video_id=abc&source=youtube',
+      mimeType: 'text/html',
+      resourceType: 'XHR',
+    });
+    assert.ok(!qoeTags.includes('document'));
+    assert.ok(!qoeTags.includes('media-api'));
+
+    const pageadTags = classifyRequestTags({
+      url: 'https://www.youtube.com/pagead/interaction/?source=youtube&video=1',
+      mimeType: 'text/html',
+      resourceType: 'XHR',
+    });
+    assert.ok(!pageadTags.includes('media-api'));
+    assert.ok(pageadTags.includes('ad/tracker-keyword'));
+
+    const playerTags = classifyRequestTags({
+      url: 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+      mimeType: 'application/json',
+      resourceType: 'Fetch',
+    });
+    assert.ok(playerTags.includes('media-api'));
+
+    const playbackTags = classifyRequestTags({
+      url: 'https://rr5.googlevideo.com/videoplayback?expire=123',
+      mimeType: 'application/octet-stream',
+      resourceType: 'Fetch',
+    });
+    assert.ok(playbackTags.includes('media-api'));
   });
 });

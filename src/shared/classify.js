@@ -52,10 +52,12 @@ const BLOCKED_BINARY_EXTENSIONS = new Set([
 ]);
 
 const AD_TRACKER_KEYWORD_RE =
-  /(?:^|[./_-])(ad|ads|adserver|adsystem|adservice|doubleclick|googlesyndication|googletagmanager|google-analytics|analytics|telemetry|tracker|tracking|pixel|beacon|metrics|prebid|vast|vpaid|ima3|popunder|popup|sponsor|promo|affiliate|fingerprint|fpjs|sentry|datadog|segment|mixpanel|amplitude|criteo|taboola|outbrain|pubmatic|rubicon|openx|appnexus|casalemedia|mgid|exoclick|juicyads|trafficjunky)(?:[./_?-]|$)/i;
+  /(?:^|[./_-])(ad|ads|adserver|adsystem|adservice|adunit|adinteraction|pagead|ptracking|log_event|doubleclick|googlesyndication|googletagmanager|google-analytics|analytics|telemetry|tracker|tracking|pixel|beacon|metrics|prebid|vast|vpaid|ima3|popunder|popup|sponsor|promo|affiliate|fingerprint|fpjs|sentry|datadog|segment|mixpanel|amplitude|criteo|taboola|outbrain|pubmatic|rubicon|openx|appnexus|casalemedia|mgid|exoclick|juicyads|trafficjunky)(?:[./_?-]|$)/i;
 
-const MEDIA_API_URL_RE =
-  /(?:playlist|manifest|stream|playback|video|hls|dash|media|player|license|widevine|fairplay|playready|chunks?|segments?|embed|source|sources)/i;
+const MEDIA_API_PATH_RE =
+  /(?:videoplayback|youtubei\/v1\/player|timedtext|playlist|manifest|stream|playback|hls|dash|license|widevine|fairplay|playready|mediainfo)/i;
+
+const TELEMETRY_PATH_RE = /(?:\/stats\/|\/ptracking\b|\/pagead\/|\/adinteraction\b|\/log_event\b)/i;
 
 /**
  * Extract lowercase hostname from URL, supporting blob:https://... inner URLs.
@@ -115,16 +117,19 @@ export function isThirdParty(requestUrl, pageHostname) {
   return reqDomain !== pageDomain;
 }
 
-function getPathnameExtension(url) {
+function getPathname(url) {
   if (!url || typeof url !== 'string') return '';
   let target = url.trim();
   if (target.startsWith('blob:')) target = target.slice(5);
-  let pathname = '';
   try {
-    pathname = new URL(target, 'https://placeholder.invalid').pathname.toLowerCase();
+    return new URL(target, 'https://placeholder.invalid').pathname;
   } catch {
-    pathname = target.split('?')[0].split('#')[0].toLowerCase();
+    return target.split('?')[0].split('#')[0];
   }
+}
+
+function getPathnameExtension(url) {
+  const pathname = getPathname(url).toLowerCase();
   const lastSlash = pathname.lastIndexOf('/');
   const filename = lastSlash === -1 ? pathname : pathname.slice(lastSlash + 1);
   const dotIdx = filename.lastIndexOf('.');
@@ -224,7 +229,10 @@ export function classifyRequestTags({ url = '', mimeType = '', resourceType = ''
   if (resType === 'xhr' || resType === 'fetch') {
     tags.add('xhr/fetch');
   }
-  if (resType === 'document' || mime.includes('html')) {
+  if (
+    resType === 'document' ||
+    (mime.includes('html') && resType !== 'xhr' && resType !== 'fetch' && resType !== 'ping' && resType !== 'other')
+  ) {
     tags.add('document');
   }
   if (resType === 'stylesheet' || mime.includes('css') || ext === '.css') {
@@ -252,7 +260,13 @@ export function classifyRequestTags({ url = '', mimeType = '', resourceType = ''
     tags.add('media');
   }
 
-  if (!isManifest && (mime.includes('json') || resType === 'xhr' || resType === 'fetch') && MEDIA_API_URL_RE.test(url)) {
+  const pathname = getPathname(url);
+  if (
+    !isManifest &&
+    (mime.includes('json') || resType === 'xhr' || resType === 'fetch') &&
+    !TELEMETRY_PATH_RE.test(pathname) &&
+    MEDIA_API_PATH_RE.test(pathname)
+  ) {
     tags.add('media-api');
   }
 

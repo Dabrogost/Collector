@@ -1,4 +1,4 @@
-import { formatDuration, formatSessionTimestamp } from '../shared/util.js';
+import { formatBytes, formatDuration, formatSessionTimestamp } from '../shared/util.js';
 import { getSetting, setSetting } from '../shared/db.js';
 import {
   pickExportDirectory,
@@ -41,7 +41,13 @@ const el = {
 
 let panelPort = null;
 let currentState = 'idle';
+let currentActiveSessionId = null;
 let clearAllConfirmUntil = 0;
+
+function isCapturableUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  return url.startsWith('http://') || url.startsWith('https://') || url.startsWith('file://');
+}
 
 function showError(msg) {
   el.errorText.textContent = String(msg || 'Unknown error');
@@ -71,11 +77,13 @@ function appendLog(message, level = 'info', timestamp = Date.now()) {
 }
 
 function readOptionsFromDom() {
-  const mb = Number.parseInt(el.optMaxBodyMb.value, 10);
+  const parsed = Number.parseInt(el.optMaxBodyMb.value, 10);
+  const clamped = Number.isFinite(parsed) ? Math.min(50, Math.max(1, parsed)) : 3;
+  el.optMaxBodyMb.value = String(clamped);
   return {
     mainHooks: Boolean(el.optMainHooks.checked),
     skipBinaryMedia: Boolean(el.optSkipBinary.checked),
-    maxBodyMb: Number.isFinite(mb) ? Math.min(50, Math.max(1, mb)) : 3,
+    maxBodyMb: clamped,
   };
 }
 
@@ -88,7 +96,8 @@ async function loadOptionsFromDb() {
   if (saved && typeof saved === 'object') {
     el.optMainHooks.checked = Boolean(saved.mainHooks);
     el.optSkipBinary.checked = saved.skipBinaryMedia !== false;
-    el.optMaxBodyMb.value = String(saved.maxBodyMb || 3);
+    const clamped = Math.min(50, Math.max(1, Number(saved.maxBodyMb) || 3));
+    el.optMaxBodyMb.value = String(clamped);
   }
 }
 
@@ -108,8 +117,30 @@ async function refreshFolderLabel() {
   }
 }
 
+async function updateIdleTargetTabUrl() {
+  if (currentState !== 'idle') return;
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const url = tab?.url || '';
+    if (!url) {
+      el.targetUrl.textContent = 'No active tab';
+      el.targetUrl.title = '';
+    } else if (!isCapturableUrl(url)) {
+      el.targetUrl.textContent = `Restricted tab: ${url}`;
+      el.targetUrl.title = url;
+    } else {
+      el.targetUrl.textContent = `Ready: ${url}`;
+      el.targetUrl.title = url;
+    }
+  } catch {
+    el.targetUrl.textContent = 'No active capture';
+    el.targetUrl.title = '';
+  }
+}
+
 function renderStatus({ recordingState, activeSession, session }) {
   currentState = recordingState || 'idle';
+  currentActiveSessionId = activeSession?.sessionId || session?.id || null;
   const isRecording = currentState === 'recording';
   const isBusy = currentState === 'starting' || currentState === 'stopping';
 
@@ -128,8 +159,12 @@ function renderStatus({ recordingState, activeSession, session }) {
   el.optMaxBodyMb.disabled = currentState !== 'idle';
 
   const target = session?.url || activeSession?.url || '';
-  el.targetUrl.textContent = target || 'No active capture';
-  el.targetUrl.title = target;
+  if (target) {
+    el.targetUrl.textContent = target;
+    el.targetUrl.title = target;
+  } else {
+    updateIdleTargetTabUrl();
+  }
 
   const counts = session?.counts || {};
   el.statRequests.textContent = String(counts.requests ?? 0);
@@ -184,7 +219,8 @@ async function refreshSessions() {
       meta.className = 'session-meta';
       const c = sess.counts || {};
       const dur = sess.endedAt && sess.startedAt ? formatDuration(sess.endedAt - sess.startedAt) : sess.status;
-      meta.textContent = `${c.requests ?? 0} req (${c.thirdPartyRequests ?? 0} 3P) · ${c.bodies ?? 0} bodies · ${c.scripts ?? 0} js · ${dur}`;
+      const bodySizePart = c.bodyBytes > 0 ? ` (${formatBytes(c.bodyBytes)})` : '';
+      meta.textContent = `${c.requests ?? 0} req (${c.thirdPartyRequests ?? 0} 3P) · ${c.bodies ?? 0} bodies${bodySizePart} · ${c.scripts ?? 0} js · ${dur}`;
 
       const actions = document.createElement('div');
       actions.className = 'session-actions';
@@ -204,6 +240,7 @@ async function refreshSessions() {
           showError(err.message);
           appendLog(`Folder export failed: ${err.message}`, 'error');
         } finally {
+          await refreshFolderLabel();
           btnFolder.disabled = false;
         }
       });
@@ -230,7 +267,7 @@ async function refreshSessions() {
       btnDel.type = 'button';
       btnDel.className = 'btn btn-sm btn-danger-outline';
       btnDel.textContent = 'Delete';
-      btnDel.disabled = sess.status === 'recording';
+      btnDel.disabled = Boolean(currentActiveSessionId && sess.id === currentActiveSessionId);
       btnDel.addEventListener('click', async () => {
         hideError();
         btnDel.disabled = true;
@@ -278,7 +315,13 @@ async function handleStart(reload) {
   try {
     const options = readOptionsFromDom();
     await saveOptionsToDb();
-    await sendSwMessage({ type: 'START_RECORDING', reload, options });
+    const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    await sendSwMessage({
+      type: 'START_RECORDING',
+      reload,
+      options,
+      tabId: typeof activeTab?.id === 'number' ? activeTab.id : undefined,
+    });
     const status = await sendSwMessage({ type: 'GET_STATUS' });
     renderStatus(status);
     await refreshSessions();
@@ -367,6 +410,16 @@ el.btnClearAll.addEventListener('click', async () => {
     appendLog('Cleared all saved sessions.');
   } catch (err) {
     showError(err.message);
+  }
+});
+
+chrome.tabs.onActivated.addListener(() => {
+  updateIdleTargetTabUrl();
+});
+
+chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+  if (tab?.active && (changeInfo.url || changeInfo.status === 'complete')) {
+    updateIdleTargetTabUrl();
   }
 });
 

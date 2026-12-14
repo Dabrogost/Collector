@@ -8,7 +8,7 @@ import {
 import { inferExtension } from '../shared/classify.js';
 import { buildHar } from '../shared/har.js';
 import { generateSummaryMarkdown } from '../shared/summary.js';
-import { loadFullSessionData, getSetting, setSetting } from '../shared/db.js';
+import { loadFullSessionData, getSetting, setSetting, deleteSetting } from '../shared/db.js';
 
 const EXPORT_DIR_SETTING_KEY = 'exportDirHandle';
 
@@ -81,9 +81,17 @@ export function buildBundleFiles({
   );
 
   // 3. dom/*
-  files.set('dom/initial.html', initialHtml?.html || '');
-  files.set('dom/rendered.html', latestSnapshot?.renderedHtml || '');
-  files.set('dom/cdp-tree.json', JSON.stringify(latestSnapshot?.cdpTree ?? null, null, 2));
+  files.set(
+    'dom/initial.html',
+    initialHtml?.html ||
+      '<!-- Initial document HTML was not captured via network navigation. Use "Reload & Record" to capture from byte 0. -->\n',
+  );
+  files.set(
+    'dom/rendered.html',
+    latestSnapshot?.renderedHtml ||
+      '<!-- Rendered DOM HTML was not captured. Take a DOM snapshot or stop a recording to capture rendered HTML. -->\n',
+  );
+  files.set('dom/cdp-tree.json', JSON.stringify(latestSnapshot?.cdpTree ?? null));
   files.set('dom/overlays.json', JSON.stringify(latestSnapshot?.overlays ?? { candidates: [] }, null, 2));
 
   const mutationAndHookEvents = events.filter((e) => e.kind === 'mutation' || e.kind === 'hook');
@@ -145,9 +153,10 @@ export function buildBundleFiles({
     if (!filename) {
       const prefix = (sc.hash || '000000000000').slice(0, 12);
       const base = deriveScriptSafeName(sc);
-      let candidate = `${prefix}_${base}.js`;
+      const suffix = sc.isInline ? '_inline' : '';
+      let candidate = `${prefix}_${base}${suffix}.js`;
       if (usedScriptFilenames.has(candidate)) {
-        candidate = `${(sc.hash || prefix).slice(0, 20)}_${base}.js`;
+        candidate = `${(sc.hash || prefix).slice(0, 20)}_${base}${suffix}.js`;
       }
       usedScriptFilenames.add(candidate);
       filename = candidate;
@@ -169,6 +178,7 @@ export function buildBundleFiles({
       isBlob: Boolean(sc.isBlob),
       length: sc.length ?? 0,
       executionContextId: sc.executionContextId ?? null,
+      sourceMapURL: sc.sourceMapURL || '',
     });
   }
   files.set('scripts/index.json', JSON.stringify(scriptIndex, null, 2));
@@ -241,26 +251,35 @@ export async function exportSessionToFolder(sessionId) {
   if (!handle) {
     handle = await pickExportDirectory();
   }
-  const granted = await verifyDirectoryPermission(handle, true);
-  if (!granted) {
-    throw new Error('Write permission to the selected export folder was denied.');
+
+  try {
+    const granted = await verifyDirectoryPermission(handle, true);
+    if (!granted) {
+      throw new Error('Write permission to the selected export folder was denied.');
+    }
+
+    const fullData = await loadFullSessionData(sessionId);
+    const { hostnameSegment, timestampSegment, files, rootFolderName } = buildBundleFiles(fullData);
+
+    const hostDir = await handle.getDirectoryHandle(hostnameSegment, { create: true });
+    const sessionDir = await hostDir.getDirectoryHandle(timestampSegment, { create: true });
+
+    for (const [relPath, content] of files.entries()) {
+      await writeBundleFileToDir(sessionDir, relPath, content);
+    }
+
+    return {
+      folderName: handle.name,
+      relativePath: rootFolderName,
+      fileCount: files.size,
+    };
+  } catch (err) {
+    if (err?.name === 'NotFoundError') {
+      await deleteSetting(EXPORT_DIR_SETTING_KEY).catch(() => {});
+      throw new Error('The previously selected export folder no longer exists or was moved. Please pick an export folder again.');
+    }
+    throw err;
   }
-
-  const fullData = await loadFullSessionData(sessionId);
-  const { hostnameSegment, timestampSegment, files, rootFolderName } = buildBundleFiles(fullData);
-
-  const hostDir = await handle.getDirectoryHandle(hostnameSegment, { create: true });
-  const sessionDir = await hostDir.getDirectoryHandle(timestampSegment, { create: true });
-
-  for (const [relPath, content] of files.entries()) {
-    await writeBundleFileToDir(sessionDir, relPath, content);
-  }
-
-  return {
-    folderName: handle.name,
-    relativePath: rootFolderName,
-    fileCount: files.size,
-  };
 }
 
 /**

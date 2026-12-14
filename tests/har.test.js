@@ -91,11 +91,14 @@ describe('har.js', () => {
     // Chronologically sorted: r1 first, then r2
     const [e1, e2] = har.log.entries;
     assert.equal(e1.request.url, 'https://example.com/api/ping');
+    assert.equal(e1.request.httpVersion, 'HTTP/2.0');
+    assert.equal(e1.request.bodySize, 11);
     assert.equal(e1.request.postData.text, '{"ok":true}');
     assert.equal(e1.response.content.encoding, 'base64');
     assert.equal(e1.response.content.text, 'AQID');
 
     assert.equal(e2.request.url, 'https://cdn.adnetwork.example/script.js?cb=123');
+    assert.equal(e2.request.httpVersion, 'HTTP/2.0');
     assert.deepEqual(e2.request.queryString, [{ name: 'cb', value: '123' }]);
     assert.equal(e2.request.cookies.length, 2);
     assert.equal(e2.response.cookies[0].name, 'tracker');
@@ -105,5 +108,13 @@ describe('har.js', () => {
     assert.equal(e2.timings.ssl, 7);
     assert.ok(e2.timings.send >= 0 && e2.timings.wait >= 0 && e2.timings.receive >= 0);
     assert.equal(e2._isThirdParty, true);
+
+    // UTF-8 multi-byte postData size check
+    const utf8Har = buildHar({
+      session,
+      requests: [{ requestId: 'r3', url: 'https://example.com/utf8', method: 'POST', postData: '€', protocol: 'h3' }],
+    });
+    assert.equal(utf8Har.log.entries[0].request.bodySize, 3);
+    assert.equal(utf8Har.log.entries[0].request.httpVersion, 'HTTP/3');
   });
 });

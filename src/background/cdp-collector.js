@@ -15,6 +15,7 @@ import {
 import {
   createSession,
   updateSession,
+  deleteSession,
   incrementSessionCounts,
   upsertRequest,
   putRequest,
@@ -26,10 +27,14 @@ import {
 } from '../shared/db.js';
 
 const ACTIVE_SESSION_KEY = 'activeSession';
+const INTERNAL_SOURCE_PREFIX = '__devtools_re_collector_internal__/';
 const TEXT_DECODER = new TextDecoder('utf-8', { fatal: false });
+const TEXT_ENCODER = new TextEncoder();
+const MAX_SCRIPT_BYTES = 15 * 1024 * 1024;
 
-// Ephemeral queue to serialize concurrent CDP handlers per requestId without storing capture state.
+// Ephemeral queues to serialize concurrent CDP handlers per requestId / session metadata without storing capture state.
 const inFlightRequestOps = new Map();
+let sessionPatchChain = Promise.resolve();
 
 function enqueueRequestOp(opKey, fn) {
   const prev = inFlightRequestOps.get(opKey) || Promise.resolve();
@@ -58,6 +63,24 @@ export async function setActiveSession(sessionInfo) {
 
 export async function clearActiveSession() {
   await chrome.storage.session.remove(ACTIVE_SESSION_KEY);
+}
+
+/**
+ * Serialize partial updates to activeSession in chrome.storage.session so
+ * Page.frameNavigated and loadingFinished (hasInitialHtml) cannot overwrite each other.
+ */
+function patchActiveSession(sessionId, updaterFn) {
+  const op = sessionPatchChain.catch(() => {}).then(async () => {
+    const current = await getActiveSession();
+    if (!current || current.sessionId !== sessionId) return null;
+    const next = updaterFn(current);
+    if (next) {
+      await setActiveSession(next);
+    }
+    return next || null;
+  });
+  sessionPatchChain = op.catch(() => {});
+  return op;
 }
 
 function flattenInitiator(initiator) {
@@ -89,6 +112,29 @@ function flattenInitiator(initiator) {
     columnNumber: typeof initiator.columnNumber === 'number' ? initiator.columnNumber : (frames[0]?.columnNumber ?? null),
     stack: frames,
   };
+}
+
+function extractPostData(request) {
+  if (!request?.hasPostData) return null;
+  if (typeof request.postData === 'string' && request.postData.length > 0) {
+    return truncateString(request.postData, 16000);
+  }
+  if (Array.isArray(request.postDataEntries) && request.postDataEntries.length > 0) {
+    const parts = [];
+    for (const entry of request.postDataEntries) {
+      if (typeof entry?.bytes === 'string' && entry.bytes.length > 0) {
+        try {
+          parts.push(TEXT_DECODER.decode(base64ToBytes(entry.bytes)));
+        } catch {
+          // ignore malformed entry
+        }
+      }
+    }
+    if (parts.length > 0) {
+      return truncateString(parts.join(''), 16000);
+    }
+  }
+  return null;
 }
 
 function isTextMime(mimeType, url) {
@@ -149,8 +195,9 @@ export async function detachCapture(tabId) {
 }
 
 /**
- * Attach chrome.debugger to tab, enable CDP domains, neutralize anti-debugging pauses,
- * create IndexedDB session, and optionally reload the tab.
+ * Attach chrome.debugger to tab, persist session before enabling CDP domains so
+ * replayed Debugger.scriptParsed events are captured, neutralize anti-debugging pauses,
+ * and optionally reload the tab.
  */
 export async function attachAndStartCapture({ tab, sessionId, options, reload = false }) {
   const tabId = tab.id;
@@ -170,7 +217,54 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
     throw new Error(`Failed to attach debugger: ${msg}`);
   }
 
+  const hostname = sanitizeHostname(getHostname(tab.url) || 'unknown-host');
+  const startedAt = Date.now();
+  const normalizedOptions = {
+    mainHooks: Boolean(options?.mainHooks),
+    maxBodyMb: Math.min(50, Math.max(1, Number(options?.maxBodyMb) || 3)),
+    skipBinaryMedia: options?.skipBinaryMedia !== false,
+  };
+
+  const sessionRecord = {
+    id: sessionId,
+    tabId,
+    url: tab.url || '',
+    title: tab.title || '',
+    hostname,
+    startedAt,
+    endedAt: null,
+    status: 'recording',
+    detachReason: null,
+    userAgent: '',
+    viewport: null,
+    options: normalizedOptions,
+    counts: {
+      requests: 0,
+      thirdPartyRequests: 0,
+      bodies: 0,
+      bodyBytes: 0,
+      scripts: 0,
+      consoleTotal: 0,
+      consoleErrors: 0,
+      snapshots: 0,
+      mutations: 0,
+    },
+  };
+
   try {
+    // Persist session & active marker BEFORE enabling domains so replayed scriptParsed events are captured
+    await createSession(sessionRecord);
+    await setActiveSession({
+      sessionId,
+      tabId,
+      hostname,
+      url: tab.url || '',
+      mainFrameId: null,
+      hasInitialHtml: false,
+      options: normalizedOptions,
+      startedAt,
+    });
+
     await sendCdp(tabId, 'Network.enable', {
       maxTotalBufferSize: 100000000,
       maxResourceBufferSize: 10000000,
@@ -205,7 +299,7 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
             height: globalThis.innerHeight || 0,
             devicePixelRatio: globalThis.devicePixelRatio || 1
           }
-        }))()`,
+        }))()\n//# sourceURL=${INTERNAL_SOURCE_PREFIX}env-info.js`,
         returnByValue: true,
       });
       if (evalRes?.result?.value) {
@@ -215,54 +309,27 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
       // ignore if page is mid-navigation
     }
 
-    const hostname = sanitizeHostname(getHostname(tab.url) || 'unknown-host');
-    const startedAt = Date.now();
-    const sessionRecord = {
-      id: sessionId,
-      tabId,
-      url: tab.url || '',
-      title: tab.title || '',
-      hostname,
-      startedAt,
-      endedAt: null,
-      status: 'recording',
-      detachReason: null,
-      userAgent: envInfo.userAgent || '',
-      viewport: envInfo.viewport || null,
-      options: {
-        mainHooks: Boolean(options?.mainHooks),
-        maxBodyMb: Number(options?.maxBodyMb) || 3,
-        skipBinaryMedia: options?.skipBinaryMedia !== false,
-      },
-      counts: {
-        requests: 0,
-        thirdPartyRequests: 0,
-        bodies: 0,
-        scripts: 0,
-        consoleTotal: 0,
-        consoleErrors: 0,
-        snapshots: 0,
-        mutations: 0,
-      },
-    };
+    if (mainFrameId) {
+      await patchActiveSession(sessionId, (cur) => ({ ...cur, mainFrameId }));
+    }
+    if (envInfo.userAgent || envInfo.viewport) {
+      await updateSession(sessionId, (s) =>
+        s
+          ? {
+              ...s,
+              userAgent: envInfo.userAgent || s.userAgent,
+              viewport: envInfo.viewport || s.viewport,
+            }
+          : null,
+      );
+    }
 
-    await createSession(sessionRecord);
-    await setActiveSession({
-      sessionId,
-      tabId,
-      hostname,
-      url: tab.url || '',
-      mainFrameId,
-      hasInitialHtml: false,
-      options: sessionRecord.options,
-      startedAt,
-    });
-
-    if (sessionRecord.options.mainHooks) {
+    if (normalizedOptions.mainHooks) {
       try {
         const hookUrl = chrome.runtime.getURL('hooks/main-hooks.js');
         const response = await fetch(hookUrl);
-        const source = await response.text();
+        const rawSource = await response.text();
+        const source = `${rawSource}\n//# sourceURL=${INTERNAL_SOURCE_PREFIX}main-hooks.js`;
         await sendCdp(tabId, 'Page.addScriptToEvaluateOnNewDocument', { source });
         if (!reload) {
           await chrome.scripting.executeScript({
@@ -283,6 +350,7 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
     return sessionRecord;
   } catch (err) {
     await clearActiveSession();
+    await deleteSession(sessionId).catch(() => {});
     await detachCapture(tabId);
     throw err;
   }
@@ -290,338 +358,61 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
 
 /**
  * Handle an incoming CDP event for the active capture session.
- * Persists every item directly to IndexedDB (Guardrail 1).
+ * Enqueues Network.* operations synchronously by tabId:requestId before any await
+ * so loadingFinished cannot overtake responseReceived or requestWillBeSent.
  */
-export async function handleCdpEvent(source, method, params, onTelemetryChange) {
+export async function handleCdpEvent(source, method, params, onTelemetryChange, onActivityLog) {
+  if (
+    method === 'Network.requestWillBeSent' ||
+    method === 'Network.requestWillBeSentExtraInfo' ||
+    method === 'Network.responseReceived' ||
+    method === 'Network.responseReceivedExtraInfo' ||
+    method === 'Network.loadingFinished' ||
+    method === 'Network.loadingFailed'
+  ) {
+    const reqId = params?.requestId;
+    if (!reqId) return;
+    const opKey = `${source.tabId}:${reqId}`;
+    return enqueueRequestOp(opKey, async () => {
+      const active = await getActiveSession();
+      if (!active || active.tabId !== source.tabId) return;
+      await handleNetworkEvent(active, method, params, onTelemetryChange, onActivityLog);
+    });
+  }
+
   const active = await getActiveSession();
   if (!active || active.tabId !== source.tabId) return;
-
-  const { sessionId, tabId, options } = active;
-  const maxBodyBytes = Math.max(1, Number(options?.maxBodyMb) || 3) * 1024 * 1024;
-  const skipBinaryMedia = options?.skipBinaryMedia !== false;
+  const { sessionId, tabId } = active;
 
   switch (method) {
     case 'Page.frameNavigated': {
       const frame = params?.frame;
       if (frame && !frame.parentId && frame.url && !frame.url.startsWith('about:')) {
         const nextHost = sanitizeHostname(getHostname(frame.url) || active.hostname);
-        await setActiveSession({
-          ...active,
+        await patchActiveSession(sessionId, (cur) => ({
+          ...cur,
           mainFrameId: frame.id,
           url: frame.url,
           hostname: nextHost,
-        });
+        }));
         await updateSession(sessionId, (s) => (s ? { ...s, url: frame.url, hostname: nextHost } : null));
         onTelemetryChange?.(sessionId);
       }
       break;
     }
 
-    case 'Network.requestWillBeSent': {
-      const reqId = params?.requestId;
-      if (!reqId) break;
-      const opKey = `${sessionId}:${reqId}`;
-      await enqueueRequestOp(opKey, async () => {
-        const currentActive = (await getActiveSession()) || active;
-        if (params.redirectResponse) {
-          const existing = await getRequest(sessionId, reqId);
-          if (existing) {
-            const redirectKey = `${sessionId}:${reqId}:redirect:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`;
-            await putRequest({
-              ...existing,
-              key: redirectKey,
-              redirected: true,
-              status: params.redirectResponse.status,
-              statusText: params.redirectResponse.statusText || '',
-              mimeType: params.redirectResponse.mimeType || existing.mimeType || '',
-              responseHeaders: { ...(existing.responseHeaders || {}), ...(params.redirectResponse.headers || {}) },
-              timing: params.redirectResponse.timing || existing.timing || null,
-              encodedDataLength: params.redirectResponse.encodedDataLength ?? existing.encodedDataLength ?? 0,
-              finishedTimestamp: params.timestamp || existing.timestamp,
-            });
-          }
-        }
-
-        const url = params.request?.url || '';
-        const resourceType = params.type || 'Other';
-        const thirdParty = isThirdParty(url, currentActive.hostname);
-        const initiator = flattenInitiator(params.initiator);
-        const tags = classifyRequestTags({ url, mimeType: '', resourceType, isThirdParty: thirdParty });
-
-        await upsertRequest(sessionId, reqId, (prev, key) => ({
-          key,
-          sessionId,
-          requestId: reqId,
-          frameId: params.frameId || null,
-          documentURL: params.documentURL || '',
-          url,
-          method: params.request?.method || 'GET',
-          resourceType,
-          mimeType: prev?.mimeType || '',
-          status: prev?.status ?? null,
-          statusText: prev?.statusText || '',
-          protocol: prev?.protocol || '',
-          requestHeaders: { ...(params.request?.headers || {}), ...(prev?.requestHeadersExtra || {}) },
-          requestHeadersExtra: prev?.requestHeadersExtra || {},
-          postData: params.request?.hasPostData ? truncateString(params.request?.postData || '', 16000) : null,
-          responseHeaders: prev?.responseHeaders || {},
-          responseHeadersExtra: prev?.responseHeadersExtra || {},
-          timestamp: params.timestamp || 0,
-          wallTime: params.wallTime || Date.now() / 1000,
-          finishedTimestamp: prev?.finishedTimestamp || null,
-          timing: prev?.timing || null,
-          encodedDataLength: prev?.encodedDataLength ?? 0,
-          remoteIPAddress: prev?.remoteIPAddress || '',
-          fromDiskCache: Boolean(prev?.fromDiskCache),
-          fromServiceWorker: Boolean(prev?.fromServiceWorker),
-          initiator,
-          isThirdParty: thirdParty,
-          isMainDocument:
-            resourceType === 'Document' &&
-            (!currentActive.mainFrameId || params.frameId === currentActive.mainFrameId),
-          tags,
-          bodyHash: prev?.bodyHash || null,
-          bodySize: prev?.bodySize ?? null,
-          bodySkippedReason: prev?.bodySkippedReason || null,
-          failed: Boolean(prev?.failed),
-          errorText: prev?.errorText || null,
+    case 'Page.navigatedWithinDocument': {
+      const nextUrl = params?.url;
+      if (nextUrl && (!active.mainFrameId || params.frameId === active.mainFrameId)) {
+        const nextHost = sanitizeHostname(getHostname(nextUrl) || active.hostname);
+        await patchActiveSession(sessionId, (cur) => ({
+          ...cur,
+          url: nextUrl,
+          hostname: nextHost,
         }));
-
-        await incrementSessionCounts(sessionId, {
-          requests: 1,
-          thirdPartyRequests: thirdParty ? 1 : 0,
-        });
+        await updateSession(sessionId, (s) => (s ? { ...s, url: nextUrl, hostname: nextHost } : null));
         onTelemetryChange?.(sessionId);
-      });
-      break;
-    }
-
-    case 'Network.requestWillBeSentExtraInfo': {
-      const reqId = params?.requestId;
-      if (!reqId) break;
-      const opKey = `${sessionId}:${reqId}`;
-      await enqueueRequestOp(opKey, async () => {
-        await upsertRequest(sessionId, reqId, (prev, key) => {
-          const extra = params.headers || {};
-          if (!prev) {
-            return {
-              key,
-              sessionId,
-              requestId: reqId,
-              requestHeaders: extra,
-              requestHeadersExtra: extra,
-              responseHeaders: {},
-              responseHeadersExtra: {},
-            };
-          }
-          return {
-            ...prev,
-            requestHeadersExtra: { ...(prev.requestHeadersExtra || {}), ...extra },
-            requestHeaders: { ...(prev.requestHeaders || {}), ...extra },
-          };
-        });
-      });
-      break;
-    }
-
-    case 'Network.responseReceived': {
-      const reqId = params?.requestId;
-      if (!reqId) break;
-      const opKey = `${sessionId}:${reqId}`;
-      await enqueueRequestOp(opKey, async () => {
-        const currentActive = (await getActiveSession()) || active;
-        const resp = params.response || {};
-        await upsertRequest(sessionId, reqId, (prev, key) => {
-          const url = resp.url || prev?.url || '';
-          const mimeType = resp.mimeType || prev?.mimeType || '';
-          const resourceType = params.type || prev?.resourceType || 'Other';
-          const thirdParty = prev?.isThirdParty ?? isThirdParty(url, currentActive.hostname);
-          const tags = classifyRequestTags({ url, mimeType, resourceType, isThirdParty: thirdParty });
-          const isMainDoc =
-            prev?.isMainDocument ||
-            (resourceType === 'Document' && (!currentActive.mainFrameId || params.frameId === currentActive.mainFrameId));
-
-          return {
-            ...(prev || { key, sessionId, requestId: reqId }),
-            url,
-            resourceType,
-            mimeType,
-            status: resp.status ?? prev?.status ?? null,
-            statusText: resp.statusText || prev?.statusText || '',
-            protocol: resp.protocol || prev?.protocol || '',
-            responseHeaders: { ...(resp.headers || {}), ...(prev?.responseHeadersExtra || {}) },
-            remoteIPAddress: resp.remoteIPAddress || prev?.remoteIPAddress || '',
-            fromDiskCache: Boolean(resp.fromDiskCache),
-            fromServiceWorker: Boolean(resp.fromServiceWorker),
-            timing: resp.timing || prev?.timing || null,
-            encodedDataLength: resp.encodedDataLength ?? prev?.encodedDataLength ?? 0,
-            isThirdParty: thirdParty,
-            isMainDocument: isMainDoc,
-            tags,
-          };
-        });
-      });
-      break;
-    }
-
-    case 'Network.responseReceivedExtraInfo': {
-      const reqId = params?.requestId;
-      if (!reqId) break;
-      const opKey = `${sessionId}:${reqId}`;
-      await enqueueRequestOp(opKey, async () => {
-        await upsertRequest(sessionId, reqId, (prev, key) => {
-          const extra = params.headers || {};
-          if (!prev) {
-            return {
-              key,
-              sessionId,
-              requestId: reqId,
-              requestHeaders: {},
-              requestHeadersExtra: {},
-              responseHeaders: extra,
-              responseHeadersExtra: extra,
-            };
-          }
-          return {
-            ...prev,
-            responseHeadersExtra: { ...(prev.responseHeadersExtra || {}), ...extra },
-            responseHeaders: { ...(prev.responseHeaders || {}), ...extra },
-          };
-        });
-      });
-      break;
-    }
-
-    case 'Network.loadingFinished': {
-      const reqId = params?.requestId;
-      if (!reqId) break;
-      const opKey = `${sessionId}:${reqId}`;
-      await enqueueRequestOp(opKey, async () => {
-        const currentActive = (await getActiveSession()) || active;
-        const req = await getRequest(sessionId, reqId);
-        if (!req) return;
-
-        const isFirstMainDoc = Boolean(req.isMainDocument && !currentActive.hasInitialHtml);
-        const allowCapture =
-          isFirstMainDoc ||
-          shouldCaptureBody({
-            url: req.url,
-            mimeType: req.mimeType,
-            sizeBytes: params.encodedDataLength ?? req.encodedDataLength,
-            maxBodyBytes,
-            skipBinaryMedia,
-          });
-
-        if (!allowCapture) {
-          await upsertRequest(sessionId, reqId, (prev) =>
-            prev
-              ? {
-                  ...prev,
-                  encodedDataLength: params.encodedDataLength ?? prev.encodedDataLength ?? 0,
-                  finishedTimestamp: params.timestamp || prev.finishedTimestamp,
-                  bodySkippedReason: 'filtered_or_oversize',
-                }
-              : null,
-          );
-          return;
-        }
-
-        // Guardrail 2: Fetch response body immediately in loadingFinished before eviction
-        let bodyResult;
-        try {
-          bodyResult = await sendCdp(tabId, 'Network.getResponseBody', { requestId: reqId });
-        } catch (err) {
-          await upsertRequest(sessionId, reqId, (prev) =>
-            prev
-              ? {
-                  ...prev,
-                  encodedDataLength: params.encodedDataLength ?? prev.encodedDataLength ?? 0,
-                  finishedTimestamp: params.timestamp || prev.finishedTimestamp,
-                  bodySkippedReason: truncateString(`getResponseBody_failed: ${err?.message || err}`, 180),
-                }
-              : null,
-          );
-          return;
-        }
-
-        const rawBody = bodyResult?.body || '';
-        const isBase64 = Boolean(bodyResult?.base64Encoded);
-        const bytes = isBase64 ? base64ToBytes(rawBody) : new TextEncoder().encode(rawBody);
-        const effectiveLimit = isFirstMainDoc ? Math.max(maxBodyBytes, 10 * 1024 * 1024) : maxBodyBytes;
-
-        if (bytes.byteLength > effectiveLimit) {
-          await upsertRequest(sessionId, reqId, (prev) =>
-            prev
-              ? {
-                  ...prev,
-                  encodedDataLength: params.encodedDataLength ?? prev.encodedDataLength ?? 0,
-                  finishedTimestamp: params.timestamp || prev.finishedTimestamp,
-                  bodySkippedReason: `decoded_oversize_${bytes.byteLength}`,
-                }
-              : null,
-          );
-          return;
-        }
-
-        const hash = await sha256Hex(bytes);
-        const isText = isTextMime(req.mimeType, req.url);
-        const content = isText ? (isBase64 ? TEXT_DECODER.decode(bytes) : rawBody) : bytes;
-        const ext = inferExtension(req.mimeType, req.url);
-
-        await putBodyIfAbsent({
-          hash,
-          ext,
-          mimeType: req.mimeType || '',
-          isText,
-          size: bytes.byteLength,
-          content,
-          createdAt: Date.now(),
-        });
-
-        if (isFirstMainDoc) {
-          const htmlText = typeof content === 'string' ? content : TEXT_DECODER.decode(bytes);
-          await addSnapshot({
-            sessionId,
-            kind: 'initial_html',
-            url: req.url,
-            capturedAt: Date.now(),
-            html: htmlText,
-          });
-          await setActiveSession({ ...currentActive, hasInitialHtml: true });
-        }
-
-        await upsertRequest(sessionId, reqId, (prev) =>
-          prev
-            ? {
-                ...prev,
-                encodedDataLength: params.encodedDataLength ?? prev.encodedDataLength ?? 0,
-                finishedTimestamp: params.timestamp || prev.finishedTimestamp,
-                bodyHash: hash,
-                bodySize: bytes.byteLength,
-                bodySkippedReason: null,
-              }
-            : null,
-        );
-
-        await incrementSessionCounts(sessionId, { bodies: 1 });
-        onTelemetryChange?.(sessionId);
-      });
-      break;
-    }
-
-    case 'Network.loadingFailed': {
-      const reqId = params?.requestId;
-      if (!reqId) break;
-      const opKey = `${sessionId}:${reqId}`;
-      await enqueueRequestOp(opKey, async () => {
-        await upsertRequest(sessionId, reqId, (prev, key) => ({
-          ...(prev || { key, sessionId, requestId: reqId }),
-          failed: true,
-          canceled: Boolean(params.canceled),
-          errorText: truncateString(params.errorText || 'Failed', 300),
-          finishedTimestamp: params.timestamp || prev?.finishedTimestamp || null,
-        }));
-      });
+      }
       break;
     }
 
@@ -633,6 +424,7 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange) 
         url.startsWith('chrome-extension://') ||
         url.startsWith('chrome://') ||
         url.startsWith('devtools://') ||
+        url.startsWith(INTERNAL_SOURCE_PREFIX) ||
         params.length === 0
       ) {
         break;
@@ -648,8 +440,10 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange) 
       const scriptSource = sourceRes?.scriptSource || '';
       if (!scriptSource || !scriptSource.trim()) break;
 
+      const byteLength = TEXT_ENCODER.encode(scriptSource).byteLength;
+      if (byteLength > MAX_SCRIPT_BYTES) break;
+
       const hash = await sha256Hex(scriptSource);
-      const byteLength = new TextEncoder().encode(scriptSource).byteLength;
 
       await putBodyIfAbsent({
         hash,
@@ -686,6 +480,9 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange) 
         executionContextId: params.executionContextId ?? null,
         startLine: params.startLine ?? 0,
         startColumn: params.startColumn ?? 0,
+        endLine: params.endLine ?? 0,
+        endColumn: params.endColumn ?? 0,
+        sourceMapURL: params.sourceMapURL || '',
         timestamp: Date.now(),
       });
 
@@ -749,7 +546,337 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange) 
         consoleTotal: 1,
         consoleErrors: 1,
       });
+      onActivityLog?.({
+        level: 'error',
+        message: `Exception: ${truncateString(text, 140)}`,
+        timestamp: Date.now(),
+      });
       onTelemetryChange?.(sessionId);
+      break;
+    }
+
+    default:
+      break;
+  }
+}
+
+async function handleNetworkEvent(active, method, params, onTelemetryChange, onActivityLog) {
+  const { sessionId, tabId, options } = active;
+  const reqId = params.requestId;
+  const maxBodyBytes = Math.max(1, Number(options?.maxBodyMb) || 3) * 1024 * 1024;
+  const skipBinaryMedia = options?.skipBinaryMedia !== false;
+
+  switch (method) {
+    case 'Network.requestWillBeSent': {
+      const isRedirect = Boolean(params.redirectResponse);
+      if (isRedirect) {
+        const existing = await getRequest(sessionId, reqId);
+        if (existing) {
+          const redirectKey = `${sessionId}:${reqId}:redirect:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`;
+          await putRequest({
+            ...existing,
+            key: redirectKey,
+            redirected: true,
+            status: params.redirectResponse.status,
+            statusText: params.redirectResponse.statusText || '',
+            mimeType: params.redirectResponse.mimeType || existing.mimeType || '',
+            responseHeaders: { ...(existing.responseHeaders || {}), ...(params.redirectResponse.headers || {}) },
+            timing: params.redirectResponse.timing || existing.timing || null,
+            encodedDataLength: params.redirectResponse.encodedDataLength ?? existing.encodedDataLength ?? 0,
+            finishedTimestamp: params.timestamp || existing.timestamp,
+          });
+        }
+      }
+
+      const url = params.request?.url || '';
+      const resourceType = params.type || 'Other';
+      const thirdParty = isThirdParty(url, active.hostname);
+      const initiator = flattenInitiator(params.initiator);
+      const tags = classifyRequestTags({ url, mimeType: '', resourceType, isThirdParty: thirdParty });
+      const postData = extractPostData(params.request);
+
+      await upsertRequest(sessionId, reqId, (prev, key) => {
+        // On redirect, start the new hop clean without inheriting previous leg status/headers/body
+        const base = isRedirect ? null : prev;
+        return {
+          key,
+          sessionId,
+          requestId: reqId,
+          frameId: params.frameId || null,
+          documentURL: params.documentURL || '',
+          url,
+          method: params.request?.method || 'GET',
+          resourceType,
+          mimeType: base?.mimeType || '',
+          status: base?.status ?? null,
+          statusText: base?.statusText || '',
+          protocol: base?.protocol || '',
+          requestHeaders: { ...(params.request?.headers || {}), ...(base?.requestHeadersExtra || {}) },
+          requestHeadersExtra: base?.requestHeadersExtra || {},
+          postData,
+          responseHeaders: base?.responseHeaders || {},
+          responseHeadersExtra: base?.responseHeadersExtra || {},
+          timestamp: params.timestamp || 0,
+          wallTime: params.wallTime || Date.now() / 1000,
+          finishedTimestamp: base?.finishedTimestamp || null,
+          timing: base?.timing || null,
+          encodedDataLength: base?.encodedDataLength ?? 0,
+          remoteIPAddress: base?.remoteIPAddress || '',
+          fromDiskCache: Boolean(base?.fromDiskCache),
+          fromServiceWorker: Boolean(base?.fromServiceWorker),
+          initiator,
+          isThirdParty: thirdParty,
+          isMainDocument:
+            resourceType === 'Document' &&
+            (!active.mainFrameId || params.frameId === active.mainFrameId),
+          tags,
+          bodyHash: base?.bodyHash || null,
+          bodySize: base?.bodySize ?? null,
+          bodySkippedReason: base?.bodySkippedReason || null,
+          failed: Boolean(base?.failed),
+          errorText: base?.errorText || null,
+        };
+      });
+
+      await incrementSessionCounts(sessionId, {
+        requests: 1,
+        thirdPartyRequests: thirdParty ? 1 : 0,
+      });
+      onTelemetryChange?.(sessionId);
+      break;
+    }
+
+    case 'Network.requestWillBeSentExtraInfo': {
+      await upsertRequest(sessionId, reqId, (prev, key) => {
+        const extra = params.headers || {};
+        if (!prev) {
+          return {
+            key,
+            sessionId,
+            requestId: reqId,
+            requestHeaders: extra,
+            requestHeadersExtra: extra,
+            responseHeaders: {},
+            responseHeadersExtra: {},
+          };
+        }
+        return {
+          ...prev,
+          requestHeadersExtra: { ...(prev.requestHeadersExtra || {}), ...extra },
+          requestHeaders: { ...(prev.requestHeaders || {}), ...extra },
+        };
+      });
+      break;
+    }
+
+    case 'Network.responseReceived': {
+      const resp = params.response || {};
+      await upsertRequest(sessionId, reqId, (prev, key) => {
+        const url = resp.url || prev?.url || '';
+        const mimeType = resp.mimeType || prev?.mimeType || '';
+        const resourceType = params.type || prev?.resourceType || 'Other';
+        const thirdParty = prev?.isThirdParty ?? isThirdParty(url, active.hostname);
+        const tags = classifyRequestTags({ url, mimeType, resourceType, isThirdParty: thirdParty });
+        const isMainDoc =
+          prev?.isMainDocument ||
+          (resourceType === 'Document' && (!active.mainFrameId || params.frameId === active.mainFrameId));
+
+        return {
+          ...(prev || { key, sessionId, requestId: reqId }),
+          url,
+          resourceType,
+          mimeType,
+          status: resp.status ?? prev?.status ?? null,
+          statusText: resp.statusText || prev?.statusText || '',
+          protocol: resp.protocol || prev?.protocol || '',
+          responseHeaders: { ...(resp.headers || {}), ...(prev?.responseHeadersExtra || {}) },
+          remoteIPAddress: resp.remoteIPAddress || prev?.remoteIPAddress || '',
+          fromDiskCache: Boolean(resp.fromDiskCache),
+          fromServiceWorker: Boolean(resp.fromServiceWorker),
+          timing: resp.timing || prev?.timing || null,
+          encodedDataLength: resp.encodedDataLength ?? prev?.encodedDataLength ?? 0,
+          isThirdParty: thirdParty,
+          isMainDocument: isMainDoc,
+          tags,
+        };
+      });
+      break;
+    }
+
+    case 'Network.responseReceivedExtraInfo': {
+      await upsertRequest(sessionId, reqId, (prev, key) => {
+        const extra = params.headers || {};
+        if (!prev) {
+          return {
+            key,
+            sessionId,
+            requestId: reqId,
+            requestHeaders: {},
+            requestHeadersExtra: {},
+            responseHeaders: extra,
+            responseHeadersExtra: extra,
+          };
+        }
+        return {
+          ...prev,
+          responseHeadersExtra: { ...(prev.responseHeadersExtra || {}), ...extra },
+          responseHeaders: { ...(prev.responseHeaders || {}), ...extra },
+        };
+      });
+      break;
+    }
+
+    case 'Network.loadingFinished': {
+      const req = await getRequest(sessionId, reqId);
+      if (!req) return;
+
+      if (
+        (req.url || '').startsWith('data:') ||
+        req.method === 'HEAD' ||
+        req.method === 'OPTIONS' ||
+        req.status === 204 ||
+        req.status === 304
+      ) {
+        await upsertRequest(sessionId, reqId, (prev) =>
+          prev
+            ? {
+                ...prev,
+                encodedDataLength: params.encodedDataLength ?? prev.encodedDataLength ?? 0,
+                finishedTimestamp: params.timestamp || prev.finishedTimestamp,
+                bodySkippedReason: 'no_body_status_or_method',
+              }
+            : null,
+        );
+        return;
+      }
+
+      const isFirstMainDoc = Boolean(req.isMainDocument && !active.hasInitialHtml);
+      const allowCapture =
+        isFirstMainDoc ||
+        shouldCaptureBody({
+          url: req.url,
+          mimeType: req.mimeType,
+          sizeBytes: params.encodedDataLength ?? req.encodedDataLength,
+          maxBodyBytes,
+          skipBinaryMedia,
+        });
+
+      if (!allowCapture) {
+        await upsertRequest(sessionId, reqId, (prev) =>
+          prev
+            ? {
+                ...prev,
+                encodedDataLength: params.encodedDataLength ?? prev.encodedDataLength ?? 0,
+                finishedTimestamp: params.timestamp || prev.finishedTimestamp,
+                bodySkippedReason: 'filtered_or_oversize',
+              }
+            : null,
+        );
+        return;
+      }
+
+      // Guardrail 2: Fetch response body immediately in loadingFinished before eviction
+      let bodyResult;
+      try {
+        bodyResult = await sendCdp(tabId, 'Network.getResponseBody', { requestId: reqId });
+      } catch (err) {
+        await upsertRequest(sessionId, reqId, (prev) =>
+          prev
+            ? {
+                ...prev,
+                encodedDataLength: params.encodedDataLength ?? prev.encodedDataLength ?? 0,
+                finishedTimestamp: params.timestamp || prev.finishedTimestamp,
+                bodySkippedReason: truncateString(`getResponseBody_failed: ${err?.message || err}`, 180),
+              }
+            : null,
+        );
+        return;
+      }
+
+      const rawBody = bodyResult?.body || '';
+      const isBase64 = Boolean(bodyResult?.base64Encoded);
+      const bytes = isBase64 ? base64ToBytes(rawBody) : TEXT_ENCODER.encode(rawBody);
+      const effectiveLimit = isFirstMainDoc ? Math.max(maxBodyBytes, 10 * 1024 * 1024) : maxBodyBytes;
+
+      if (bytes.byteLength > effectiveLimit) {
+        await upsertRequest(sessionId, reqId, (prev) =>
+          prev
+            ? {
+                ...prev,
+                encodedDataLength: params.encodedDataLength ?? prev.encodedDataLength ?? 0,
+                finishedTimestamp: params.timestamp || prev.finishedTimestamp,
+                bodySkippedReason: `decoded_oversize_${bytes.byteLength}`,
+              }
+            : null,
+        );
+        return;
+      }
+
+      const hash = await sha256Hex(bytes);
+      const isText = isTextMime(req.mimeType, req.url);
+      const content = isText ? (isBase64 ? TEXT_DECODER.decode(bytes) : rawBody) : bytes;
+      const ext = inferExtension(req.mimeType, req.url);
+
+      await putBodyIfAbsent({
+        hash,
+        ext,
+        mimeType: req.mimeType || '',
+        isText,
+        size: bytes.byteLength,
+        content,
+        createdAt: Date.now(),
+      });
+
+      if (isFirstMainDoc) {
+        const htmlText = typeof content === 'string' ? content : TEXT_DECODER.decode(bytes);
+        await addSnapshot({
+          sessionId,
+          kind: 'initial_html',
+          url: req.url,
+          capturedAt: Date.now(),
+          html: htmlText,
+        });
+        await patchActiveSession(sessionId, (cur) => ({ ...cur, hasInitialHtml: true }));
+      }
+
+      await upsertRequest(sessionId, reqId, (prev) =>
+        prev
+          ? {
+              ...prev,
+              encodedDataLength: params.encodedDataLength ?? prev.encodedDataLength ?? 0,
+              finishedTimestamp: params.timestamp || prev.finishedTimestamp,
+              bodyHash: hash,
+              bodySize: bytes.byteLength,
+              bodySkippedReason: null,
+            }
+          : null,
+      );
+
+      await incrementSessionCounts(sessionId, {
+        bodies: 1,
+        bodyBytes: bytes.byteLength,
+      });
+
+      if (Array.isArray(req.tags) && req.tags.includes('manifest')) {
+        onActivityLog?.({
+          level: 'info',
+          message: `Manifest captured: ${truncateString(req.url, 120)}`,
+          timestamp: Date.now(),
+        });
+      }
+
+      onTelemetryChange?.(sessionId);
+      break;
+    }
+
+    case 'Network.loadingFailed': {
+      await upsertRequest(sessionId, reqId, (prev, key) => ({
+        ...(prev || { key, sessionId, requestId: reqId }),
+        failed: true,
+        canceled: Boolean(params.canceled),
+        errorText: truncateString(params.errorText || 'Failed', 300),
+        finishedTimestamp: params.timestamp || prev?.finishedTimestamp || null,
+      }));
       break;
     }
 

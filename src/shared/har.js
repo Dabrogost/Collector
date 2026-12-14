@@ -1,14 +1,15 @@
 import { bytesToBase64 } from './util.js';
 
-function headerMapToList(headersObj) {
-  if (!headersObj || typeof headersObj !== 'object') return [];
-  const out = [];
-  for (const [name, value] of Object.entries(headersObj)) {
-    if (value === undefined || value === null) continue;
-    const strVal = Array.isArray(value) ? value.join(', ') : String(value);
-    out.push({ name, value: strVal });
-  }
-  return out;
+const TEXT_ENCODER = new TextEncoder();
+
+function normalizeHttpVersion(proto) {
+  const p = String(proto || '').trim().toLowerCase();
+  if (!p) return 'HTTP/1.1';
+  if (p === 'h2' || p === 'http/2' || p === 'http/2.0') return 'HTTP/2.0';
+  if (p === 'h3' || p === 'http/3' || p === 'http/3.0') return 'HTTP/3';
+  if (p === 'http/1.1') return 'HTTP/1.1';
+  if (p === 'http/1.0') return 'HTTP/1.0';
+  return proto;
 }
 
 function mergeHeaders(baseHeaders, extraHeaders) {
@@ -176,15 +177,16 @@ export function buildHar({ session, requests = [], bodiesByHash = new Map() }) {
       }
     }
 
+    const httpVersion = normalizeHttpVersion(req.protocol);
     const requestObj = {
       method: req.method || 'GET',
       url: req.url || '',
-      httpVersion: req.protocol || 'HTTP/1.1',
+      httpVersion,
       headers: reqHeaders,
       queryString: parseQueryString(req.url || ''),
       cookies: parseRequestCookies(reqHeaders),
       headersSize: estimateHeadersSize(reqHeaders),
-      bodySize: req.postData ? req.postData.length : 0,
+      bodySize: req.postData ? TEXT_ENCODER.encode(req.postData).byteLength : 0,
     };
 
     if (req.postData) {
@@ -198,7 +200,7 @@ export function buildHar({ session, requests = [], bodiesByHash = new Map() }) {
     const responseObj = {
       status: req.status ?? 0,
       statusText: req.statusText || (req.failed ? req.errorText || 'Failed' : ''),
-      httpVersion: req.protocol || 'HTTP/1.1',
+      httpVersion,
       headers: respHeaders,
       cookies: parseResponseCookies(respHeaders),
       content,

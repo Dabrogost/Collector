@@ -188,4 +188,46 @@ describe('summary.js & bundle layout', () => {
       'bodyHash',
     ]);
   });
+
+  it('escapes backticks in summary cells, formats undefined globals, and adds helpful HTML fallback comments', () => {
+    const md = generateSummaryMarkdown({
+      session: sampleData.session,
+      events: [{ kind: 'exception', level: 'error', text: 'bad `token` | pipe', stackFrames: [] }],
+      latestSnapshot: { globals: { count: 1, globals: [{ key: 'undefKey', type: 'undefined', preview: undefined }] } },
+    });
+    assert.match(md, /bad 'token' \\\| pipe/);
+    assert.match(md, /`undefKey`: `undefined`/);
+
+    const emptyBundle = buildBundleFiles({ session: sampleData.session });
+    assert.match(emptyBundle.files.get('dom/initial.html'), /Reload & Record/);
+    assert.match(emptyBundle.files.get('dom/rendered.html'), /Rendered DOM HTML was not captured/);
+  });
+
+  it('unmasks underlying site script initiator when wrapped by a chrome-extension:// hook', () => {
+    const md = generateSummaryMarkdown({
+      session: sampleData.session,
+      requests: [
+        {
+          requestId: 'req-ext-wrap',
+          url: 'https://rr5.googlevideo.com/videoplayback?id=1',
+          method: 'POST',
+          status: 200,
+          resourceType: 'Fetch',
+          mimeType: 'application/octet-stream',
+          isThirdParty: true,
+          tags: ['xhr/fetch', 'media-api'],
+          initiator: {
+            type: 'script',
+            url: 'chrome-extension://mnjggcdmjocbbbhaepdhchncahnbgone/js/document.js',
+            stack: [
+              { functionName: 'fetch', url: 'chrome-extension://mnjggcdmjocbbbhaepdhchncahnbgone/js/document.js', lineNumber: 1, columnNumber: 100 },
+              { functionName: 'loadChunk', url: 'https://www.youtube.com/s/player/base.js', lineNumber: 444, columnNumber: 12 },
+            ],
+          },
+        },
+      ],
+    });
+    assert.match(md, /https:\/\/www\.youtube\.com\/s\/player\/base\.js:444:12/);
+    assert.doesNotMatch(md, /mnjggcdmjocbbbhaepdhchncahnbgone/);
+  });
 });

@@ -2,6 +2,8 @@ import { truncateString } from '../shared/util.js';
 import { addSnapshot, addEventsBulk, updateSession, incrementSessionCounts } from '../shared/db.js';
 import { sendCdp } from './cdp-collector.js';
 
+const INTERNAL_SOURCE_PREFIX = '__devtools_re_collector_internal__/';
+
 const RENDERED_HTML_EXPRESSION = `(() => {
   const MAX_DEPTH = 64;
   const MAX_BYTES = 12 * 1024 * 1024;
@@ -83,6 +85,12 @@ const RENDERED_HTML_EXPRESSION = `(() => {
           push('\\n<!-- /SHADOW-ROOT -->\\n');
         }
 
+        if (tag === 'template' && node.content) {
+          push('\\n<!-- TEMPLATE-CONTENT -->\\n');
+          serializeNode(node.content, depth + 1);
+          push('\\n<!-- /TEMPLATE-CONTENT -->\\n');
+        }
+
         if (tag === 'iframe') {
           const src = node.getAttribute('src') || node.src || '';
           push('\\n<!-- IFRAME src="' + escapeAttr(src) + '" -->\\n');
@@ -146,13 +154,15 @@ const RENDERED_HTML_EXPRESSION = `(() => {
     },
     userAgent: globalThis.navigator?.userAgent || '',
   };
-})()`;
+})()
+//# sourceURL=${INTERNAL_SOURCE_PREFIX}rendered-html.js`;
 
 const OVERLAY_SCAN_EXPRESSION = `(() => {
   const KEYWORD_RE = /(?:^|[^a-z0-9])(ad|ads|adunit|adslot|advert|advertisement|banner|sponsor|overlay|modal|backdrop|popup|popunder|interstitial|paywall|subscribe|cookie-banner|consent|gdpr|blocker)(?:[^a-z0-9]|$)/i;
   const SKIP_TAGS = new Set(['HTML', 'HEAD', 'BODY', 'SCRIPT', 'STYLE', 'LINK', 'META', 'NOSCRIPT', 'BR']);
   const MAX_SCAN = 25000;
-  const MAX_MATCHES = 500;
+  const MAX_RAW_MATCHES = 2000;
+  const MAX_RETURNED = 500;
   const vw = Math.max(1, globalThis.innerWidth || document.documentElement?.clientWidth || 1);
   const vh = Math.max(1, globalThis.innerHeight || document.documentElement?.clientHeight || 1);
   const vpArea = vw * vh;
@@ -167,6 +177,11 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
       return globalThis.CSS.escape(str);
     }
     return String(str).replace(/[^a-zA-Z0-9_-]/g, '\\\\$&');
+  }
+
+  function getClassString(el) {
+    if (typeof el.className === 'string') return el.className;
+    return el.getAttribute?.('class') || '';
   }
 
   function buildSelector(el) {
@@ -187,8 +202,9 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
         break;
       }
       let seg = tag;
-      if (typeof cur.className === 'string' && cur.className.trim()) {
-        const cls = cur.className.trim().split(/\\s+/).slice(0, 2).map(cssEscape).join('.');
+      const clsStr = getClassString(cur).trim();
+      if (clsStr) {
+        const cls = clsStr.split(/\\s+/).slice(0, 2).map(cssEscape).join('.');
         if (cls) seg += '.' + cls;
       }
       const parent = cur.parentElement;
@@ -217,8 +233,10 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
   function collectElements() {
     const list = [];
     const queue = document.documentElement ? [document.documentElement] : [];
-    while (queue.length > 0 && list.length < MAX_SCAN) {
-      const node = queue.shift();
+    let qi = 0;
+    while (qi < queue.length && list.length < MAX_SCAN) {
+      const node = queue[qi];
+      qi += 1;
       if (!node || node.nodeType !== 1) continue;
       list.push(node);
       if (node.shadowRoot) {
@@ -233,10 +251,23 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
     return list;
   }
 
+  function scoreMatch(reasons, ratio) {
+    let score = ratio * 10;
+    for (let i = 0; i < reasons.length; i += 1) {
+      const r = reasons[i];
+      if (r === 'large_viewport_overlay') score += 50;
+      else if (r === 'fixed_high_z') score += 35;
+      else if (r === 'tag_iframe') score += 20;
+      else if (r === 'tag_ins') score += 18;
+      else if (r === 'ad_overlay_keyword') score += 10;
+    }
+    return score;
+  }
+
   const elements = collectElements();
   const matches = [];
 
-  for (let i = 0; i < elements.length && matches.length < MAX_MATCHES; i += 1) {
+  for (let i = 0; i < elements.length && matches.length < MAX_RAW_MATCHES; i += 1) {
     const el = elements[i];
     const tag = el.tagName || '';
     if (SKIP_TAGS.has(tag)) continue;
@@ -260,9 +291,12 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
       reasons.push('fixed_high_z');
     }
 
-    const aboveNormalFlow = position === 'fixed' || position === 'sticky' || position === 'absolute' || zIndex > 0;
+    const aboveNormalFlow =
+      position === 'fixed' || position === 'sticky' || (position === 'absolute' && zIndex >= 10);
+    const skipMediaCanvasForLarge =
+      (tag === 'CANVAS' || tag === 'VIDEO') && !((position === 'fixed' || position === 'sticky') && zIndex >= 100);
     const visible = display !== 'none' && visibility !== 'hidden' && opacity > 0 && rect.width > 0 && rect.height > 0;
-    if (aboveNormalFlow && visible && viewportCoverageRatio > 0.25) {
+    if (!skipMediaCanvasForLarge && aboveNormalFlow && visible && viewportCoverageRatio > 0.25) {
       reasons.push('large_viewport_overlay');
     }
 
@@ -271,7 +305,7 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
     }
 
     const idVal = typeof el.id === 'string' ? el.id : '';
-    const classVal = typeof el.className === 'string' ? el.className : '';
+    const classVal = getClassString(el);
     let dataMatch = false;
     if (el.attributes) {
       for (let a = 0; a < el.attributes.length; a += 1) {
@@ -288,11 +322,18 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
 
     if (reasons.length === 0) continue;
 
+    let inShadowDom = false;
+    try {
+      inShadowDom = typeof globalThis.ShadowRoot === 'function' && el.getRootNode() instanceof globalThis.ShadowRoot;
+    } catch {}
+
     matches.push({
+      _score: scoreMatch(reasons, viewportCoverageRatio),
       tag: tag.toLowerCase(),
       id: trunc(idVal, 200),
       classes: classVal ? classVal.trim().split(/\\s+/).slice(0, 20) : [],
       selector: trunc(buildSelector(el), 300),
+      inShadowDom,
       reasons,
       computed: {
         position,
@@ -314,19 +355,25 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
     });
   }
 
+  matches.sort((a, b) => b._score - a._score);
+  const topCandidates = matches.slice(0, MAX_RETURNED).map(({ _score, ...rest }) => rest);
+
   return {
     scannedCount: elements.length,
-    matchCount: matches.length,
+    matchCount: topCandidates.length,
+    totalRawMatches: matches.length,
     viewport: { width: vw, height: vh },
-    candidates: matches,
+    candidates: topCandidates,
   };
-})()`;
+})()
+//# sourceURL=${INTERNAL_SOURCE_PREFIX}overlay-scan.js`;
 
 const GLOBALS_DIFF_EXPRESSION = `(() => {
   const MAX_DEPTH = 3;
   const MAX_KEYS = 50;
   const MAX_ARRAY = 50;
   const MAX_STR = 1000;
+  const INTERNAL_SYM = Symbol.for('__devtools_re_collector_internal__');
 
   function trunc(val, max = MAX_STR) {
     const s = typeof val === 'string' ? val : String(val ?? '');
@@ -425,13 +472,21 @@ const GLOBALS_DIFF_EXPRESSION = `(() => {
     return walk(root, 0);
   }
 
+  const mountParent = document.documentElement || document.body;
+  if (!mountParent) {
+    return { error: 'Document root unavailable for globals diff', count: 0, globals: [] };
+  }
+
   let nativeKeys;
   const iframe = document.createElement('iframe');
+  iframe[INTERNAL_SYM] = true;
   iframe.style.display = 'none';
   iframe.setAttribute('aria-hidden', 'true');
-  const mountParent = document.documentElement || document.body;
   try {
     mountParent.appendChild(iframe);
+    if (!iframe.contentWindow) {
+      return { error: 'Probe iframe contentWindow unavailable', count: 0, globals: [] };
+    }
     nativeKeys = new Set(Object.getOwnPropertyNames(iframe.contentWindow));
   } catch (err) {
     return { error: trunc(err?.message || err, 300), count: 0, globals: [] };
@@ -443,7 +498,7 @@ const GLOBALS_DIFF_EXPRESSION = `(() => {
   const nonNative = [];
   for (let i = 0; i < allKeys.length; i += 1) {
     const key = allKeys[i];
-    if (nativeKeys.has(key)) continue;
+    if (/^\\d+$/.test(key) || nativeKeys.has(key)) continue;
     let val;
     let thrown = null;
     try {
@@ -469,7 +524,8 @@ const GLOBALS_DIFF_EXPRESSION = `(() => {
     count: nonNative.length,
     globals: nonNative,
   };
-})()`;
+})()
+//# sourceURL=${INTERNAL_SOURCE_PREFIX}globals-diff.js`;
 
 const STORAGE_DUMP_EXPRESSION = `(() => {
   function dumpArea(area) {
@@ -491,14 +547,16 @@ const STORAGE_DUMP_EXPRESSION = `(() => {
     localStorage: dumpArea(globalThis.localStorage),
     sessionStorage: dumpArea(globalThis.sessionStorage),
   };
-})()`;
+})()
+//# sourceURL=${INTERNAL_SOURCE_PREFIX}storage-dump.js`;
 
 const DRAIN_HOOKS_EXPRESSION = `(() => {
   const sym = Symbol.for('__devtools_re_collector_hooks_v1__');
   const buf = globalThis[sym];
   if (!buf || typeof buf.drain !== 'function') return { active: false, events: [], dropped: 0 };
   return { active: true, ...buf.drain() };
-})()`;
+})()
+//# sourceURL=${INTERNAL_SOURCE_PREFIX}drain-hooks.js`;
 
 async function evalValue(tabId, expression, fallback = null) {
   try {
@@ -628,6 +686,7 @@ export async function captureDomAndRuntimeSnapshot({ tabId, sessionId, trigger =
     if (!s) return null;
     return {
       ...s,
+      url: rendered?.url || s.url,
       title: rendered?.title || s.title,
       viewport: rendered?.viewport || s.viewport,
       userAgent: rendered?.userAgent || s.userAgent,
@@ -644,5 +703,6 @@ export async function captureDomAndRuntimeSnapshot({ tabId, sessionId, trigger =
     globalCount: globals?.count ?? globals?.globals?.length ?? 0,
     cookieCount: cookies.length,
     hookEventsDrained: hookDrain?.events?.length ?? 0,
+    hookDropped: hookDrain?.dropped ?? 0,
   };
 }

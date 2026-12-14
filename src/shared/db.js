@@ -3,18 +3,57 @@ const DB_VERSION = 1;
 
 let dbPromise = null;
 
-function reqToPromise(request) {
+/**
+ * Execute a callback inside an IndexedDB transaction, attaching tx.oncomplete /
+ * tx.onabort / tx.onerror synchronously BEFORE any IDB requests can fire.
+ * Never await inside `fn(tx, resolveWith)` — chain via IDB onsuccess callbacks.
+ * @template T
+ * @param {string | string[]} storeNames
+ * @param {'readonly' | 'readwrite'} mode
+ * @param {(tx: IDBTransaction, setResult: (val: T) => void, rejectTx: (err: unknown) => void) => void} fn
+ * @returns {Promise<T>}
+ */
+async function withTx(storeNames, mode, fn) {
+  const db = await openDb();
   return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error || new Error('IndexedDB request failed'));
-  });
-}
+    const tx = db.transaction(storeNames, mode);
+    let hasResult = false;
+    let resultValue;
+    let settled = false;
 
-function txDone(tx) {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
-    tx.onerror = () => reject(tx.error || new Error('IndexedDB transaction failed'));
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err instanceof Error ? err : new Error(String(err || 'IndexedDB transaction error')));
+    };
+
+    tx.oncomplete = () => {
+      if (settled) return;
+      settled = true;
+      resolve(hasResult ? resultValue : undefined);
+    };
+    tx.onabort = () => fail(tx.error || new Error('IndexedDB transaction aborted'));
+    tx.onerror = () => fail(tx.error || new Error('IndexedDB transaction failed'));
+
+    const setResult = (val) => {
+      hasResult = true;
+      resultValue = val;
+    };
+
+    const rejectTx = (err) => {
+      try {
+        tx.abort();
+      } catch {
+        // Ignore if already aborted/finished
+      }
+      fail(err);
+    };
+
+    try {
+      fn(tx, setResult, rejectTx);
+    } catch (err) {
+      rejectTx(err);
+    }
   });
 }
 
@@ -96,19 +135,17 @@ export function openDb() {
 }
 
 export async function createSession(session) {
-  const db = await openDb();
-  const tx = db.transaction('sessions', 'readwrite');
-  tx.objectStore('sessions').put(session);
-  await txDone(tx);
-  return session;
+  return withTx('sessions', 'readwrite', (tx, setResult) => {
+    tx.objectStore('sessions').put(session);
+    setResult(session);
+  });
 }
 
 export async function getSession(sessionId) {
-  const db = await openDb();
-  const tx = db.transaction('sessions', 'readonly');
-  const result = await reqToPromise(tx.objectStore('sessions').get(sessionId));
-  await txDone(tx);
-  return result || null;
+  return withTx('sessions', 'readonly', (tx, setResult) => {
+    const req = tx.objectStore('sessions').get(sessionId);
+    req.onsuccess = () => setResult(req.result || null);
+  });
 }
 
 /**
@@ -117,16 +154,24 @@ export async function getSession(sessionId) {
  * @param {(current: object | null) => object | null} updaterFn
  */
 export async function updateSession(sessionId, updaterFn) {
-  const db = await openDb();
-  const tx = db.transaction('sessions', 'readwrite');
-  const store = tx.objectStore('sessions');
-  const existing = await reqToPromise(store.get(sessionId));
-  const next = updaterFn(existing || null);
-  if (next) {
-    store.put(next);
-  }
-  await txDone(tx);
-  return next || null;
+  return withTx('sessions', 'readwrite', (tx, setResult, rejectTx) => {
+    const store = tx.objectStore('sessions');
+    const getReq = store.get(sessionId);
+    getReq.onsuccess = () => {
+      try {
+        const existing = getReq.result || null;
+        const next = updaterFn(existing);
+        if (next) {
+          store.put(next);
+          setResult(next);
+        } else {
+          setResult(null);
+        }
+      } catch (err) {
+        rejectTx(err);
+      }
+    };
+  });
 }
 
 /**
@@ -141,6 +186,7 @@ export async function incrementSessionCounts(sessionId, delta) {
       requests: 0,
       thirdPartyRequests: 0,
       bodies: 0,
+      bodyBytes: 0,
       scripts: 0,
       consoleTotal: 0,
       consoleErrors: 0,
@@ -156,11 +202,42 @@ export async function incrementSessionCounts(sessionId, delta) {
 }
 
 export async function listSessions() {
-  const db = await openDb();
-  const tx = db.transaction('sessions', 'readonly');
-  const all = await reqToPromise(tx.objectStore('sessions').getAll());
-  await txDone(tx);
+  const all = await withTx('sessions', 'readonly', (tx, setResult) => {
+    const req = tx.objectStore('sessions').getAll();
+    req.onsuccess = () => setResult(req.result || []);
+  });
   return (all || []).sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+}
+
+/**
+ * Transition any stale 'recording' sessions (except activeSessionId) to 'detached'.
+ * @param {string | null} [activeSessionId=null]
+ */
+export async function reconcileStaleRecordingSessions(activeSessionId = null) {
+  return withTx('sessions', 'readwrite', (tx, setResult, rejectTx) => {
+    const store = tx.objectStore('sessions');
+    const getReq = store.getAll();
+    getReq.onsuccess = () => {
+      try {
+        const now = Date.now();
+        let updatedCount = 0;
+        for (const sess of getReq.result || []) {
+          if (sess && sess.status === 'recording' && sess.id !== activeSessionId) {
+            store.put({
+              ...sess,
+              status: 'detached',
+              detachReason: sess.detachReason || 'browser_restart_or_crash',
+              endedAt: sess.endedAt || now,
+            });
+            updatedCount += 1;
+          }
+        }
+        setResult(updatedCount);
+      } catch (err) {
+        rejectTx(err);
+      }
+    };
+  });
 }
 
 /**
@@ -169,40 +246,45 @@ export async function listSessions() {
  */
 export async function upsertRequest(sessionId, requestId, updaterFn) {
   const key = `${sessionId}:${requestId}`;
-  const db = await openDb();
-  const tx = db.transaction('requests', 'readwrite');
-  const store = tx.objectStore('requests');
-  const existing = await reqToPromise(store.get(key));
-  const next = updaterFn(existing || null, key);
-  if (next) {
-    store.put(next);
-  }
-  await txDone(tx);
-  return next || null;
+  return withTx('requests', 'readwrite', (tx, setResult, rejectTx) => {
+    const store = tx.objectStore('requests');
+    const getReq = store.get(key);
+    getReq.onsuccess = () => {
+      try {
+        const existing = getReq.result || null;
+        const next = updaterFn(existing, key);
+        if (next) {
+          store.put(next);
+          setResult(next);
+        } else {
+          setResult(null);
+        }
+      } catch (err) {
+        rejectTx(err);
+      }
+    };
+  });
 }
 
 export async function putRequest(record) {
-  const db = await openDb();
-  const tx = db.transaction('requests', 'readwrite');
-  tx.objectStore('requests').put(record);
-  await txDone(tx);
-  return record;
+  return withTx('requests', 'readwrite', (tx, setResult) => {
+    tx.objectStore('requests').put(record);
+    setResult(record);
+  });
 }
 
 export async function getRequest(sessionId, requestId) {
-  const db = await openDb();
-  const tx = db.transaction('requests', 'readonly');
-  const result = await reqToPromise(tx.objectStore('requests').get(`${sessionId}:${requestId}`));
-  await txDone(tx);
-  return result || null;
+  return withTx('requests', 'readonly', (tx, setResult) => {
+    const req = tx.objectStore('requests').get(`${sessionId}:${requestId}`);
+    req.onsuccess = () => setResult(req.result || null);
+  });
 }
 
 export async function getSessionRequests(sessionId) {
-  const db = await openDb();
-  const tx = db.transaction('requests', 'readonly');
-  const index = tx.objectStore('requests').index('sessionId');
-  const items = await reqToPromise(index.getAll(sessionId));
-  await txDone(tx);
+  const items = await withTx('requests', 'readonly', (tx, setResult) => {
+    const req = tx.objectStore('requests').index('sessionId').getAll(sessionId);
+    req.onsuccess = () => setResult(req.result || []);
+  });
   return (items || []).sort((a, b) => (a.wallTime || a.timestamp || 0) - (b.wallTime || b.timestamp || 0));
 }
 
@@ -212,109 +294,109 @@ export async function getSessionRequests(sessionId) {
  * @returns {Promise<{ inserted: boolean }>}
  */
 export async function putBodyIfAbsent(bodyRecord) {
-  const db = await openDb();
-  const tx = db.transaction('bodies', 'readwrite');
-  const store = tx.objectStore('bodies');
-  const existing = await reqToPromise(store.get(bodyRecord.hash));
-  let inserted = false;
-  if (!existing) {
-    store.put(bodyRecord);
-    inserted = true;
-  }
-  await txDone(tx);
-  return { inserted };
+  return withTx('bodies', 'readwrite', (tx, setResult, rejectTx) => {
+    const store = tx.objectStore('bodies');
+    const getReq = store.get(bodyRecord.hash);
+    getReq.onsuccess = () => {
+      try {
+        if (!getReq.result) {
+          store.put(bodyRecord);
+          setResult({ inserted: true });
+        } else {
+          setResult({ inserted: false });
+        }
+      } catch (err) {
+        rejectTx(err);
+      }
+    };
+  });
 }
 
 export async function getBody(hash) {
   if (!hash) return null;
-  const db = await openDb();
-  const tx = db.transaction('bodies', 'readonly');
-  const result = await reqToPromise(tx.objectStore('bodies').get(hash));
-  await txDone(tx);
-  return result || null;
+  return withTx('bodies', 'readonly', (tx, setResult) => {
+    const req = tx.objectStore('bodies').get(hash);
+    req.onsuccess = () => setResult(req.result || null);
+  });
 }
 
 export async function getBodiesByHashes(hashes) {
   const unique = Array.from(new Set((hashes || []).filter(Boolean)));
   const map = new Map();
   if (unique.length === 0) return map;
-  const db = await openDb();
-  const tx = db.transaction('bodies', 'readonly');
-  const store = tx.objectStore('bodies');
-  const results = await Promise.all(unique.map((hash) => reqToPromise(store.get(hash))));
-  await txDone(tx);
-  for (let i = 0; i < unique.length; i += 1) {
-    if (results[i]) {
-      map.set(unique[i], results[i]);
+  return withTx('bodies', 'readonly', (tx, setResult) => {
+    const store = tx.objectStore('bodies');
+    setResult(map);
+    for (const hash of unique) {
+      const req = store.get(hash);
+      req.onsuccess = () => {
+        if (req.result) {
+          map.set(hash, req.result);
+        }
+      };
     }
-  }
-  return map;
+  });
 }
 
 export async function putScript(record) {
-  const db = await openDb();
-  const tx = db.transaction('scripts', 'readwrite');
-  tx.objectStore('scripts').put(record);
-  await txDone(tx);
-  return record;
+  return withTx('scripts', 'readwrite', (tx, setResult) => {
+    tx.objectStore('scripts').put(record);
+    setResult(record);
+  });
 }
 
 export async function getSessionScripts(sessionId) {
-  const db = await openDb();
-  const tx = db.transaction('scripts', 'readonly');
-  const index = tx.objectStore('scripts').index('sessionId');
-  const items = await reqToPromise(index.getAll(sessionId));
-  await txDone(tx);
+  const items = await withTx('scripts', 'readonly', (tx, setResult) => {
+    const req = tx.objectStore('scripts').index('sessionId').getAll(sessionId);
+    req.onsuccess = () => setResult(req.result || []);
+  });
   return (items || []).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
 }
 
 export async function addEvent(eventRecord) {
-  const db = await openDb();
-  const tx = db.transaction('events', 'readwrite');
-  const id = await reqToPromise(tx.objectStore('events').add(eventRecord));
-  await txDone(tx);
-  return { ...eventRecord, id };
+  return withTx('events', 'readwrite', (tx, setResult) => {
+    const req = tx.objectStore('events').add(eventRecord);
+    req.onsuccess = () => setResult({ ...eventRecord, id: req.result });
+  });
 }
 
 export async function addEventsBulk(eventRecords) {
   if (!Array.isArray(eventRecords) || eventRecords.length === 0) return 0;
-  const db = await openDb();
-  const tx = db.transaction('events', 'readwrite');
-  const store = tx.objectStore('events');
-  for (const record of eventRecords) {
-    store.add(record);
-  }
-  await txDone(tx);
-  return eventRecords.length;
+  return withTx('events', 'readwrite', (tx, setResult) => {
+    const store = tx.objectStore('events');
+    for (const record of eventRecords) {
+      store.add(record);
+    }
+    setResult(eventRecords.length);
+  });
 }
 
 export async function getSessionEvents(sessionId, kind = null) {
-  const db = await openDb();
-  const tx = db.transaction('events', 'readonly');
-  const store = tx.objectStore('events');
-  const items = kind
-    ? await reqToPromise(store.index('sessionKind').getAll([sessionId, kind]))
-    : await reqToPromise(store.index('sessionId').getAll(sessionId));
-  await txDone(tx);
+  const items = await withTx('events', 'readonly', (tx, setResult) => {
+    const store = tx.objectStore('events');
+    const req = kind
+      ? store.index('sessionKind').getAll([sessionId, kind])
+      : store.index('sessionId').getAll(sessionId);
+    req.onsuccess = () => setResult(req.result || []);
+  });
   return (items || []).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0) || (a.id || 0) - (b.id || 0));
 }
 
 export async function addSnapshot(snapshotRecord) {
-  const db = await openDb();
-  const tx = db.transaction('snapshots', 'readwrite');
-  const id = await reqToPromise(tx.objectStore('snapshots').add(snapshotRecord));
-  await txDone(tx);
-  return { ...snapshotRecord, id };
+  return withTx('snapshots', 'readwrite', (tx, setResult) => {
+    const req = tx.objectStore('snapshots').add(snapshotRecord);
+    req.onsuccess = () => setResult({ ...snapshotRecord, id: req.result });
+  });
 }
 
 export async function getSessionSnapshots(sessionId, kind = null) {
-  const db = await openDb();
-  const tx = db.transaction('snapshots', 'readonly');
-  const store = tx.objectStore('snapshots');
-  const items = kind
-    ? await reqToPromise(store.index('sessionKind').getAll([sessionId, kind]))
-    : await reqToPromise(store.index('sessionId').getAll(sessionId));
-  await txDone(tx);
+  const items = await withTx('snapshots', 'readonly', (tx, setResult) => {
+    const store = tx.objectStore('snapshots');
+    const req = kind
+      ? store.index('sessionKind').getAll([sessionId, kind])
+      : store.index('sessionId').getAll(sessionId);
+    req.onsuccess = () => setResult(req.result || []);
+  });
   return (items || []).sort((a, b) => (a.capturedAt || 0) - (b.capturedAt || 0) || (a.id || 0) - (b.id || 0));
 }
 
@@ -328,80 +410,133 @@ export async function getInitialHtmlSnapshot(sessionId) {
   return items.length > 0 ? items[0] : null;
 }
 
-async function deleteBySessionIndex(store, indexName, sessionId) {
-  const keys = await reqToPromise(store.index(indexName).getAllKeys(sessionId));
-  for (const key of keys || []) {
-    store.delete(key);
-  }
-}
-
 /**
- * Delete a session and all its child records, then garbage-collect unreferenced bodies.
+ * Delete a session and all its child records, then garbage-collect unreferenced bodies
+ * inside one synchronous-callback readwrite transaction (no microtask auto-commit gaps).
  * @param {string} sessionId
  */
 export async function deleteSession(sessionId) {
-  const db = await openDb();
-  const tx = db.transaction(['sessions', 'requests', 'scripts', 'events', 'snapshots', 'bodies'], 'readwrite');
+  return withTx(
+    ['sessions', 'requests', 'scripts', 'events', 'snapshots', 'bodies'],
+    'readwrite',
+    (tx, setResult, rejectTx) => {
+      tx.objectStore('sessions').delete(sessionId);
 
-  tx.objectStore('sessions').delete(sessionId);
-  await deleteBySessionIndex(tx.objectStore('requests'), 'sessionId', sessionId);
-  await deleteBySessionIndex(tx.objectStore('scripts'), 'sessionId', sessionId);
-  await deleteBySessionIndex(tx.objectStore('events'), 'sessionId', sessionId);
-  await deleteBySessionIndex(tx.objectStore('snapshots'), 'sessionId', sessionId);
+      const childStores = ['requests', 'scripts', 'events', 'snapshots'];
+      let pendingDeletes = childStores.length;
 
-  const referencedHashes = new Set();
-  const remainingRequests = await reqToPromise(tx.objectStore('requests').getAll());
-  for (const req of remainingRequests || []) {
-    if (req.bodyHash) referencedHashes.add(req.bodyHash);
-  }
-  const remainingScripts = await reqToPromise(tx.objectStore('scripts').getAll());
-  for (const sc of remainingScripts || []) {
-    if (sc.hash) referencedHashes.add(sc.hash);
-  }
+      const startBodyGc = () => {
+        try {
+          const reqStore = tx.objectStore('requests');
+          const scriptStore = tx.objectStore('scripts');
+          const bodiesStore = tx.objectStore('bodies');
 
-  const bodiesStore = tx.objectStore('bodies');
-  const allBodyKeys = await reqToPromise(bodiesStore.getAllKeys());
-  for (const hash of allBodyKeys || []) {
-    if (!referencedHashes.has(hash)) {
-      bodiesStore.delete(hash);
-    }
-  }
+          let remainingRequests = null;
+          let remainingScripts = null;
+          let allBodyKeys = null;
+          let pendingReads = 3;
 
-  await txDone(tx);
+          const finishGc = () => {
+            try {
+              const referenced = new Set();
+              for (const r of remainingRequests || []) {
+                if (r.bodyHash) referenced.add(r.bodyHash);
+              }
+              for (const s of remainingScripts || []) {
+                if (s.hash) referenced.add(s.hash);
+              }
+              for (const hash of allBodyKeys || []) {
+                if (!referenced.has(hash)) {
+                  bodiesStore.delete(hash);
+                }
+              }
+              setResult(true);
+            } catch (err) {
+              rejectTx(err);
+            }
+          };
+
+          const rReq = reqStore.getAll();
+          rReq.onsuccess = () => {
+            remainingRequests = rReq.result || [];
+            pendingReads -= 1;
+            if (pendingReads === 0) finishGc();
+          };
+
+          const sReq = scriptStore.getAll();
+          sReq.onsuccess = () => {
+            remainingScripts = sReq.result || [];
+            pendingReads -= 1;
+            if (pendingReads === 0) finishGc();
+          };
+
+          const bReq = bodiesStore.getAllKeys();
+          bReq.onsuccess = () => {
+            allBodyKeys = bReq.result || [];
+            pendingReads -= 1;
+            if (pendingReads === 0) finishGc();
+          };
+        } catch (err) {
+          rejectTx(err);
+        }
+      };
+
+      for (const storeName of childStores) {
+        const store = tx.objectStore(storeName);
+        const keysReq = store.index('sessionId').getAllKeys(sessionId);
+        keysReq.onsuccess = () => {
+          try {
+            for (const key of keysReq.result || []) {
+              store.delete(key);
+            }
+            pendingDeletes -= 1;
+            if (pendingDeletes === 0) {
+              startBodyGc();
+            }
+          } catch (err) {
+            rejectTx(err);
+          }
+        };
+      }
+    },
+  );
 }
 
 export async function clearAllSessions() {
-  const db = await openDb();
-  const tx = db.transaction(['sessions', 'requests', 'bodies', 'scripts', 'events', 'snapshots'], 'readwrite');
-  tx.objectStore('sessions').clear();
-  tx.objectStore('requests').clear();
-  tx.objectStore('bodies').clear();
-  tx.objectStore('scripts').clear();
-  tx.objectStore('events').clear();
-  tx.objectStore('snapshots').clear();
-  await txDone(tx);
+  return withTx(
+    ['sessions', 'requests', 'bodies', 'scripts', 'events', 'snapshots'],
+    'readwrite',
+    (tx, setResult) => {
+      tx.objectStore('sessions').clear();
+      tx.objectStore('requests').clear();
+      tx.objectStore('bodies').clear();
+      tx.objectStore('scripts').clear();
+      tx.objectStore('events').clear();
+      tx.objectStore('snapshots').clear();
+      setResult(true);
+    },
+  );
 }
 
 export async function getSetting(key, defaultValue = null) {
-  const db = await openDb();
-  const tx = db.transaction('settings', 'readonly');
-  const row = await reqToPromise(tx.objectStore('settings').get(key));
-  await txDone(tx);
-  return row ? row.value : defaultValue;
+  return withTx('settings', 'readonly', (tx, setResult) => {
+    const req = tx.objectStore('settings').get(key);
+    req.onsuccess = () => setResult(req.result ? req.result.value : defaultValue);
+  });
 }
 
 export async function setSetting(key, value) {
-  const db = await openDb();
-  const tx = db.transaction('settings', 'readwrite');
-  tx.objectStore('settings').put({ key, value });
-  await txDone(tx);
+  return withTx('settings', 'readwrite', (tx, setResult) => {
+    tx.objectStore('settings').put({ key, value });
+    setResult(value);
+  });
 }
 
 export async function deleteSetting(key) {
-  const db = await openDb();
-  const tx = db.transaction('settings', 'readwrite');
-  tx.objectStore('settings').delete(key);
-  await txDone(tx);
+  return withTx('settings', 'readwrite', (tx, setResult) => {
+    tx.objectStore('settings').delete(key);
+    setResult(true);
+  });
 }
 
 /**

@@ -1,10 +1,16 @@
 (() => {
   const HOOK_SYMBOL = Symbol.for('__devtools_re_collector_hooks_v1__');
+  const INTERNAL_SYM = Symbol.for('__devtools_re_collector_internal__');
+  try {
+    if (globalThis.frameElement && globalThis.frameElement[INTERNAL_SYM]) return;
+  } catch {}
   if (globalThis[HOOK_SYMBOL]) return;
 
   const MAX_BUFFER = 2000;
   const MAX_STR = 1000;
-  const OVERLAY_KEYWORD_RE = /(?:ad|ads|adunit|adslot|overlay|modal|backdrop|popup|interstitial|paywall)/i;
+  const OVERLAY_KEYWORD_RE =
+    /(?:^|[^a-z0-9])(ad|ads|adunit|adslot|advert|advertisement|banner|sponsor|modal|backdrop|popup|popunder|interstitial|paywall|consent|gdpr|dialog)(?:[^a-z0-9]|$)/i;
+  const DECORATIVE_TAGS = new Set(['img', 'svg', 'path', 'use', 'g', 'span', 'yt-icon']);
 
   const buffer = [];
   let dropped = 0;
@@ -53,18 +59,18 @@
 
   // 1. MutationObserver for dynamically inserted scripts, iframes, and overlay-like elements
   try {
-    const inspectNode = (node) => {
-      if (!node || node.nodeType !== 1) return;
+    const recordNode = (node) => {
+      if (!node || node.nodeType !== 1 || node[INTERNAL_SYM]) return;
       const tag = (node.tagName || '').toLowerCase();
       const id = typeof node.id === 'string' ? node.id : '';
-      const className = typeof node.className === 'string' ? node.className : '';
+      const className = typeof node.className === 'string' ? node.className : (node.getAttribute?.('class') || '');
       const styleAttr = node.getAttribute?.('style') || '';
 
       const isInterestingTag = tag === 'script' || tag === 'iframe' || tag === 'ins';
-      const isOverlayLike =
-        OVERLAY_KEYWORD_RE.test(id) ||
-        OVERLAY_KEYWORD_RE.test(className) ||
-        /position\s*:\s*(fixed|sticky)/i.test(styleAttr);
+      const hasFixedInline = /position\s*:\s*(fixed|sticky)/i.test(styleAttr);
+      const isKeywordCandidate =
+        !DECORATIVE_TAGS.has(tag) && (OVERLAY_KEYWORD_RE.test(id) || OVERLAY_KEYWORD_RE.test(className));
+      const isOverlayLike = hasFixedInline || isKeywordCandidate;
 
       if (isInterestingTag || isOverlayLike) {
         pushEvent('mutation', 'dom_insert', {
@@ -78,10 +84,25 @@
           overlayLike: isOverlayLike,
         });
       }
+    };
 
-      if (node.children && node.children.length > 0 && node.children.length <= 25) {
-        for (let i = 0; i < node.children.length; i += 1) {
-          inspectNode(node.children[i]);
+    const inspectNode = (node) => {
+      if (!node || node.nodeType !== 1 || node[INTERNAL_SYM]) return;
+      recordNode(node);
+
+      if (node.children && node.children.length > 0) {
+        if (node.children.length <= 25) {
+          for (let i = 0; i < node.children.length; i += 1) {
+            inspectNode(node.children[i]);
+          }
+        } else {
+          try {
+            const nested = node.querySelectorAll('script, iframe, ins');
+            const cap = Math.min(nested.length, 50);
+            for (let i = 0; i < cap; i += 1) {
+              recordNode(nested[i]);
+            }
+          } catch {}
         }
       }
     };
@@ -108,25 +129,24 @@
   JSON.parse = new Proxy(origJsonParse, {
     apply(target, thisArg, argArray) {
       const input = argArray[0];
-      if (typeof input === 'string' && input.length > 2048) {
-        const result = Reflect.apply(target, thisArg, argArray);
-        let topLevelType = typeof result;
-        let keys = [];
-        if (result && typeof result === 'object') {
-          topLevelType = Array.isArray(result) ? `array(${result.length})` : 'object';
-          try {
+      const result = Reflect.apply(target, thisArg, argArray);
+      try {
+        if (typeof input === 'string' && input.length > 2048) {
+          let topLevelType = typeof result;
+          let keys = [];
+          if (result && typeof result === 'object') {
+            topLevelType = Array.isArray(result) ? `array(${result.length})` : 'object';
             keys = Object.keys(result).slice(0, 50);
-          } catch {}
+          }
+          pushEvent('hook', 'json_parse', {
+            size: input.length,
+            topLevelType,
+            keys,
+            stack: captureCallerStack(2),
+          });
         }
-        pushEvent('hook', 'json_parse', {
-          size: input.length,
-          topLevelType,
-          keys,
-          stack: captureCallerStack(2),
-        });
-        return result;
-      }
-      return Reflect.apply(target, thisArg, argArray);
+      } catch {}
+      return result;
     },
   });
 
@@ -134,14 +154,16 @@
   const origEval = globalThis.eval;
   globalThis.eval = new Proxy(origEval, {
     apply(target, thisArg, argArray) {
-      const code = argArray[0];
-      if (typeof code === 'string') {
-        pushEvent('hook', 'eval', {
-          length: code.length,
-          preview: trunc(code, MAX_STR),
-          stack: captureCallerStack(2),
-        });
-      }
+      try {
+        const code = argArray[0];
+        if (typeof code === 'string') {
+          pushEvent('hook', 'eval', {
+            length: code.length,
+            preview: trunc(code, MAX_STR),
+            stack: captureCallerStack(2),
+          });
+        }
+      } catch {}
       return Reflect.apply(target, thisArg, argArray);
     },
   });
@@ -150,23 +172,27 @@
   const OrigFunction = globalThis.Function;
   globalThis.Function = new Proxy(OrigFunction, {
     apply(target, thisArg, argArray) {
-      const body = argArray.length > 0 ? String(argArray[argArray.length - 1] ?? '') : '';
-      pushEvent('hook', 'function_ctor', {
-        argCount: Math.max(0, argArray.length - 1),
-        length: body.length,
-        preview: trunc(body, MAX_STR),
-        stack: captureCallerStack(2),
-      });
+      try {
+        const body = argArray.length > 0 ? String(argArray[argArray.length - 1] ?? '') : '';
+        pushEvent('hook', 'function_ctor', {
+          argCount: Math.max(0, argArray.length - 1),
+          length: body.length,
+          preview: trunc(body, MAX_STR),
+          stack: captureCallerStack(2),
+        });
+      } catch {}
       return Reflect.apply(target, thisArg, argArray);
     },
     construct(target, argArray, newTarget) {
-      const body = argArray.length > 0 ? String(argArray[argArray.length - 1] ?? '') : '';
-      pushEvent('hook', 'function_ctor', {
-        argCount: Math.max(0, argArray.length - 1),
-        length: body.length,
-        preview: trunc(body, MAX_STR),
-        stack: captureCallerStack(2),
-      });
+      try {
+        const body = argArray.length > 0 ? String(argArray[argArray.length - 1] ?? '') : '';
+        pushEvent('hook', 'function_ctor', {
+          argCount: Math.max(0, argArray.length - 1),
+          length: body.length,
+          preview: trunc(body, MAX_STR),
+          stack: captureCallerStack(2),
+        });
+      } catch {}
       return Reflect.construct(target, argArray, newTarget);
     },
   });
