@@ -80,3 +80,8 @@ google-chrome --silent-debugger-extension-api
     ├── storage.json
     └── targets.json          # included when OOPIFs or workers are attached
 ```
+
+## License
+
+Licensed under the GNU General Public License v3.0. See [LICENSE](LICENSE) for full terms.
+

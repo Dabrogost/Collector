@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "license": "GPL-3.0-or-later",
   "description": "DevTools RE & Ad-Block Collector Chrome MV3 Extension",
   "scripts": {
     "build": "node build.mjs",
