@@ -6,7 +6,8 @@
   "description": "DevTools RE & Ad-Block Collector Chrome MV3 Extension",
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test tests/*.test.js"
+    "test": "node --test tests/*.test.js",
+    "audit:sw": "node scripts/audit-dist.mjs"
   },
   "dependencies": {
     "fflate": "^0.8.4"
