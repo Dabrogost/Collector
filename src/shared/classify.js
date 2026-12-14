@@ -263,6 +263,8 @@ export function classifyRequestTags({ url = '', mimeType = '', resourceType = ''
   const pathname = getPathname(url);
   if (
     !isManifest &&
+    ext !== '.webmanifest' &&
+    !/\.webmanifest$/i.test(pathname) &&
     (mime.includes('json') || resType === 'xhr' || resType === 'fetch') &&
     !TELEMETRY_PATH_RE.test(pathname) &&
     MEDIA_API_PATH_RE.test(pathname)

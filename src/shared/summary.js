@@ -1,5 +1,5 @@
 import { getHostname, getRegistrableDomain, isMediaOrManifestRequest } from './classify.js';
-import { formatDuration, truncateString } from './util.js';
+import { formatDuration, mergeChildTargetEvents, truncateString } from './util.js';
 
 function mdCell(val) {
   return String(val ?? '')
@@ -87,7 +87,7 @@ export function generateSummaryMarkdown({
     session?.endedAt && session?.startedAt
       ? Math.max(0, session.endedAt - session.startedAt)
       : 0;
-  const targetEvents = events.filter((e) => e.kind === 'target');
+  const targetEvents = mergeChildTargetEvents(events);
   const wsSseEvents = events.filter((e) => e.kind === 'ws' || e.kind === 'sse');
   const wsFramesCount = wsSseEvents.filter(
     (e) => e.wsEvent === 'frame_sent' || e.wsEvent === 'frame_received' || e.wsEvent === 'sse_message',

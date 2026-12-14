@@ -4,6 +4,7 @@ import {
   sanitizeFilename,
   sanitizePathSegment,
   formatSessionTimestamp,
+  mergeChildTargetEvents,
 } from '../shared/util.js';
 import { inferExtension } from '../shared/classify.js';
 import { buildHar } from '../shared/har.js';
@@ -48,7 +49,7 @@ export function buildBundleFiles({
   const files = new Map();
 
   const wsEvents = events.filter((e) => e.kind === 'ws' || e.kind === 'sse');
-  const targetEvents = events.filter((e) => e.kind === 'target');
+  const targetEvents = mergeChildTargetEvents(events);
   const hasScreenshot = Boolean(
     latestSnapshot?.screenshotHash && bodiesByHash.get(latestSnapshot.screenshotHash),
   );

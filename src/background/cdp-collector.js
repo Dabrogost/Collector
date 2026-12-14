@@ -34,6 +34,7 @@ const TEXT_ENCODER = new TextEncoder();
 const MAX_SCRIPT_BYTES = 15 * 1024 * 1024;
 const MAX_POST_DATA_CHARS = 64000;
 const MAX_WS_FRAMES_PER_SESSION = 2000;
+const CHILD_TARGET_TYPES = new Set(['iframe', 'worker', 'service_worker', 'shared_worker']);
 
 // Ephemeral queues to serialize concurrent CDP handlers per requestId / session metadata without storing capture state.
 const inFlightRequestOps = new Map();
@@ -500,21 +501,61 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
       break;
     }
 
-    case 'Page.frameNavigated': {
-      // Only update top-level session URL/host for the main page target (never OOPIFs)
-      if (source.sessionId) break;
-      const frame = params?.frame;
-      if (frame && !frame.parentId && frame.url && !frame.url.startsWith('about:')) {
-        const nextHost = sanitizeHostname(getHostname(frame.url) || active.hostname);
-        await patchActiveSession(sessionId, (cur) => ({
-          ...cur,
-          mainFrameId: frame.id,
-          url: frame.url,
-          hostname: nextHost,
-        }));
-        await updateSession(sessionId, (s) => (s ? { ...s, url: frame.url, hostname: nextHost } : null));
-        onTelemetryChange?.(sessionId);
+    case 'Target.targetInfoChanged': {
+      const info = params?.targetInfo || {};
+      const targetUrl = info.url || '';
+      if (
+        !info.attached ||
+        !CHILD_TARGET_TYPES.has(info.type) ||
+        !targetUrl ||
+        targetUrl.startsWith('about:') ||
+        targetUrl.startsWith('chrome-extension://') ||
+        targetUrl.startsWith('chrome://') ||
+        targetUrl.startsWith('devtools://')
+      ) {
+        break;
       }
+      await addEvent({
+        sessionId,
+        kind: 'target',
+        action: 'updated',
+        targetId: info.targetId || '',
+        targetType: info.type || 'other',
+        url: truncateString(targetUrl, 1000),
+        title: truncateString(info.title || '', 300),
+        timestamp: Date.now(),
+      });
+      onTelemetryChange?.(sessionId);
+      break;
+    }
+
+    case 'Page.frameNavigated': {
+      const frame = params?.frame;
+      if (!frame || frame.parentId || !frame.url || frame.url.startsWith('about:')) break;
+      if (source.sessionId) {
+        if (!frame.url.startsWith('chrome-extension://') && !frame.url.startsWith('chrome://')) {
+          await addEvent({
+            sessionId,
+            kind: 'target',
+            action: 'navigated',
+            childSessionId: source.sessionId,
+            targetType: 'iframe',
+            url: truncateString(frame.url, 1000),
+            timestamp: Date.now(),
+          });
+          onTelemetryChange?.(sessionId);
+        }
+        break;
+      }
+      const nextHost = sanitizeHostname(getHostname(frame.url) || active.hostname);
+      await patchActiveSession(sessionId, (cur) => ({
+        ...cur,
+        mainFrameId: frame.id,
+        url: frame.url,
+        hostname: nextHost,
+      }));
+      await updateSession(sessionId, (s) => (s ? { ...s, url: frame.url, hostname: nextHost } : null));
+      onTelemetryChange?.(sessionId);
       break;
     }
 

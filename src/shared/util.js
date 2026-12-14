@@ -419,3 +419,51 @@ export function formatDuration(ms) {
   const rem = Math.round(secs % 60);
   return `${mins}m ${rem}s`;
 }
+
+/**
+ * Merge child target lifecycle events (`attached`, `navigated`, `updated`) into
+ * one consolidated record per child target with its latest non-empty URL/title.
+ * @param {object[]} events
+ * @returns {object[]}
+ */
+export function mergeChildTargetEvents(events = []) {
+  const byKey = new Map();
+  const targetIdToKey = new Map();
+
+  for (const ev of events) {
+    if (!ev || ev.kind !== 'target') continue;
+    const key =
+      ev.childSessionId ||
+      (ev.targetId ? targetIdToKey.get(ev.targetId) : null) ||
+      ev.targetId;
+    if (!key) continue;
+
+    let entry = byKey.get(key);
+    if (!entry) {
+      entry = {
+        sessionId: ev.sessionId,
+        kind: 'target',
+        action: ev.action || 'attached',
+        childSessionId: ev.childSessionId || '',
+        targetId: ev.targetId || '',
+        targetType: ev.targetType || 'other',
+        url: ev.url || '',
+        title: ev.title || '',
+        timestamp: ev.timestamp || 0,
+      };
+      byKey.set(key, entry);
+    } else {
+      if (ev.url) entry.url = ev.url;
+      if (ev.title) entry.title = ev.title;
+      if (ev.targetType && entry.targetType === 'other') entry.targetType = ev.targetType;
+      if (ev.childSessionId && !entry.childSessionId) entry.childSessionId = ev.childSessionId;
+      if (ev.targetId && !entry.targetId) entry.targetId = ev.targetId;
+    }
+
+    if (entry.targetId) {
+      targetIdToKey.set(entry.targetId, key);
+    }
+  }
+
+  return Array.from(byKey.values());
+}

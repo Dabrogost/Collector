@@ -138,6 +138,13 @@ describe('classify.js', () => {
       resourceType: 'Fetch',
     });
     assert.ok(playbackTags.includes('media-api'));
+
+    const webmanifestTags = classifyRequestTags({
+      url: 'https://www.youtube.com/manifest.webmanifest',
+      mimeType: 'application/manifest+json',
+      resourceType: 'Other',
+    });
+    assert.ok(!webmanifestTags.includes('media-api'));
   });
 
   it('detects script obfuscation signals and computes bounded score', () => {

@@ -314,4 +314,22 @@ describe('summary.js & bundle layout', () => {
     assert.ok(bundle.files.has('network/websockets.jsonl'));
     assert.ok(bundle.files.has('runtime/targets.json'));
   });
+
+  it('merges OOPIF attached + navigated/updated events so targets.json and summary.md show navigated URLs', () => {
+    const data = {
+      ...sampleData,
+      events: [
+        { sessionId: 'sess_sum_1', kind: 'target', action: 'attached', childSessionId: 'child-oopif', targetId: 'tgt-1', targetType: 'iframe', url: '', timestamp: 100 },
+        { sessionId: 'sess_sum_1', kind: 'target', action: 'navigated', childSessionId: 'child-oopif', targetType: 'iframe', url: 'https://tpc.googlesyndication.com/sodar/5k7CCto5.html', timestamp: 200 },
+      ],
+    };
+    const md = generateSummaryMarkdown(data);
+    assert.match(md, /\*\*Child Targets \(OOPIFs \/ Workers\):\*\* 1/);
+    assert.match(md, /https:\/\/tpc\.googlesyndication\.com\/sodar\/5k7CCto5\.html/);
+
+    const bundle = buildBundleFiles(data);
+    const targets = JSON.parse(bundle.files.get('runtime/targets.json'));
+    assert.equal(targets.length, 1);
+    assert.equal(targets[0].url, 'https://tpc.googlesyndication.com/sodar/5k7CCto5.html');
+  });
 });
