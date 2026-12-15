@@ -94,10 +94,25 @@ function formatStackTop(frames) {
 function endpointSignature(rawUrl) {
   try {
     const u = new URL(rawUrl);
+    if (!u.origin || u.origin === 'null') {
+      return String(rawUrl || '').split('?')[0];
+    }
     return `${u.origin}${u.pathname}`;
   } catch {
     return String(rawUrl || '').split('?')[0];
   }
+}
+
+function dedupeScriptsByHash(list) {
+  const seen = new Set();
+  const out = [];
+  for (const sc of list) {
+    const key = sc?.hash || sc?.scriptId || '';
+    if (key && seen.has(key)) continue;
+    if (key) seen.add(key);
+    out.push(sc);
+  }
+  return out;
 }
 
 /**
@@ -272,9 +287,11 @@ export function generateSummaryMarkdown({
   // 5. Inline / Eval / Dynamic & Obfuscated Scripts
   lines.push('## 5. Inline / Eval / Dynamic Scripts');
   lines.push('');
-  const dynamicScripts = scripts
-    .filter((s) => s.isEval || s.isBlob || s.isInline || !s.url)
-    .sort((a, b) => (b.length || 0) - (a.length || 0));
+  const dynamicScripts = dedupeScriptsByHash(
+    scripts
+      .filter((s) => s.isEval || s.isBlob || s.isInline || !s.url)
+      .sort((a, b) => (b.length || 0) - (a.length || 0)),
+  );
   if (dynamicScripts.length === 0) {
     lines.push('_No inline, eval, or blob scripts captured._');
   } else {
@@ -288,14 +305,16 @@ export function generateSummaryMarkdown({
     }
     if (dynamicScripts.length > 50) {
       lines.push('');
-      lines.push(`_Showing largest 50 of ${dynamicScripts.length} inline/eval/blob scripts (see \`scripts/index.json\` for all)._`);
+      lines.push(`_Showing largest 50 of ${dynamicScripts.length} unique inline/eval/blob scripts (see \`scripts/index.json\` for all)._`);
     }
   }
   lines.push('');
 
-  const obfuscatedScripts = scripts
-    .filter((s) => (s.obfuscationScore || 0) >= 35)
-    .sort((a, b) => (b.obfuscationScore || 0) - (a.obfuscationScore || 0));
+  const obfuscatedScripts = dedupeScriptsByHash(
+    scripts
+      .filter((s) => (s.obfuscationScore || 0) >= 35)
+      .sort((a, b) => (b.obfuscationScore || 0) - (a.obfuscationScore || 0)),
+  );
   if (obfuscatedScripts.length > 0) {
     lines.push('### Flagged Obfuscated Scripts');
     lines.push('');
@@ -468,6 +487,8 @@ export function generateSummaryMarkdown({
   for (const req of requests) {
     if (isBlockedByClient(req) || req.failed) continue;
     if (!(req.tags || []).includes('ad/tracker-keyword')) continue;
+    if (!/^https?:\/\//i.test(req.url || '')) continue;
+    if (req.isMainDocument || (req.resourceType === 'Document' && !req.isThirdParty)) continue;
     const sig = endpointSignature(req.url);
     if (!sig) continue;
     const existing = unblockedAdEndpoints.get(sig);

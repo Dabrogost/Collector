@@ -428,4 +428,51 @@ describe('summary.js & bundle layout', () => {
     const blockedHar = har.log.entries.find((e) => e.request.url.includes('doubleclick'));
     assert.equal(blockedHar._blockedReason, 'other');
   });
+
+  it('deduplicates Section 5 scripts by hash and ignores data:/1P-document URLs in Section 10 ad endpoints', () => {
+    const md = generateSummaryMarkdown({
+      session: sampleData.session,
+      requests: [
+        {
+          requestId: 'req-blocked',
+          url: 'https://id.rlcdn.com/472486.gif',
+          method: 'GET',
+          status: null,
+          failed: true,
+          errorText: 'net::ERR_BLOCKED_BY_CLIENT',
+          resourceType: 'Image',
+          isThirdParty: true,
+          tags: ['ad/tracker-keyword'],
+        },
+        {
+          requestId: 'req-data',
+          url: 'data:text/javascript,const ads=1;',
+          method: 'GET',
+          status: 200,
+          resourceType: 'Script',
+          isThirdParty: false,
+          tags: ['script', 'ad/tracker-keyword'],
+        },
+        {
+          requestId: 'req-1p-doc',
+          url: 'https://www.reddit.com/r/Adblock/comments/123/pharmaceutical_ads/',
+          method: 'GET',
+          status: 200,
+          resourceType: 'Document',
+          isThirdParty: false,
+          isMainDocument: true,
+          tags: ['document', 'ad/tracker-keyword'],
+        },
+      ],
+      scripts: [
+        { scriptId: 's1', url: '', hash: 'aaaa11112222', isEval: true, length: 13645, obfuscationScore: 60, obfuscationSignals: ['dynamic_eval', 'control_flow_flattening'] },
+        { scriptId: 's2', url: '', hash: 'aaaa11112222', isEval: true, length: 13645, obfuscationScore: 60, obfuscationSignals: ['dynamic_eval', 'control_flow_flattening'] },
+      ],
+      events: [],
+    });
+
+    assert.doesNotMatch(md, /nulltext\/javascript/);
+    assert.doesNotMatch(md, /pharmaceutical_ads/);
+    assert.equal((md.match(/`aaaa11112222`/g) || []).length, 2); // once in dynamic table, once in flagged table
+  });
 });

@@ -217,11 +217,12 @@ export function inferExtension(mimeType = '', url = '') {
  * @param {{ url: string, mimeType?: string, resourceType?: string, isThirdParty?: boolean }} req
  * @returns {string[]}
  */
-export function classifyRequestTags({ url = '', mimeType = '', resourceType = '' }) {
+export function classifyRequestTags({ url = '', mimeType = '', resourceType = '', isThirdParty: thirdParty = false }) {
   const tags = new Set();
   const mime = String(mimeType || '').toLowerCase();
   const resType = String(resourceType || '').toLowerCase();
   const ext = getPathnameExtension(url);
+  const isHttpUrl = /^https?:\/\//i.test(String(url || ''));
 
   if (resType === 'script' || mime.includes('javascript') || mime.includes('ecmascript') || ext === '.js' || ext === '.mjs') {
     tags.add('script');
@@ -261,10 +262,14 @@ export function classifyRequestTags({ url = '', mimeType = '', resourceType = ''
   }
 
   const pathname = getPathname(url);
+  const isWebAppManifest =
+    resType === 'manifest' ||
+    ext === '.webmanifest' ||
+    /\.webmanifest$/i.test(pathname) ||
+    /(?:^|\/)(?:site|app|web)?manifest\.json$/i.test(pathname);
   if (
     !isManifest &&
-    ext !== '.webmanifest' &&
-    !/\.webmanifest$/i.test(pathname) &&
+    !isWebAppManifest &&
     (mime.includes('json') || resType === 'xhr' || resType === 'fetch') &&
     !TELEMETRY_PATH_RE.test(pathname) &&
     MEDIA_API_PATH_RE.test(pathname)
@@ -272,7 +277,7 @@ export function classifyRequestTags({ url = '', mimeType = '', resourceType = ''
     tags.add('media-api');
   }
 
-  if (AD_TRACKER_KEYWORD_RE.test(url)) {
+  if (isHttpUrl && !(resType === 'document' && !thirdParty) && AD_TRACKER_KEYWORD_RE.test(url)) {
     tags.add('ad/tracker-keyword');
   }
 

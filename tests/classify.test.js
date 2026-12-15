@@ -145,6 +145,28 @@ describe('classify.js', () => {
       resourceType: 'Other',
     });
     assert.ok(!webmanifestTags.includes('media-api'));
+
+    const pwaManifestTags = classifyRequestTags({
+      url: 'https://www.redditstatic.com/shreddit/assets/favicon/manifest.json',
+      mimeType: 'application/json',
+      resourceType: 'Manifest',
+    });
+    assert.ok(!pwaManifestTags.includes('media-api'));
+
+    const dataScriptTags = classifyRequestTags({
+      url: 'data:text/javascript,const adPixel = "track";',
+      mimeType: 'text/javascript',
+      resourceType: 'Script',
+    });
+    assert.ok(!dataScriptTags.includes('ad/tracker-keyword'));
+
+    const firstPartyDocAdSlug = classifyRequestTags({
+      url: 'https://www.reddit.com/r/Adblock/comments/1yj6b8m/pharmaceutical_ads/',
+      mimeType: 'text/html',
+      resourceType: 'Document',
+      isThirdParty: false,
+    });
+    assert.ok(!firstPartyDocAdSlug.includes('ad/tracker-keyword'));
   });
 
   it('detects script obfuscation signals and computes bounded score', () => {
