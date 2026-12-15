@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="src/icons/icon-128.png" alt="DevTools RE & Ad-Block Collector logo" width="64" height="64">
+</p>
+
 # DevTools RE & Ad-Block Collector
 
 Chrome Manifest V3 extension that captures Chrome DevTools Protocol (CDP) network, script, child-target (OOPIF/worker), DOM/Shadow DOM, and runtime telemetry for the active tab and exports a structured per-site artifact bundle for reverse engineering and ad-block rule development.

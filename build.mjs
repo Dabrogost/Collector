@@ -12,10 +12,15 @@ async function build() {
   await rm(distDir, { recursive: true, force: true });
   await mkdir(resolve(distDir, 'background'), { recursive: true });
   await mkdir(resolve(distDir, 'hooks'), { recursive: true });
+  await mkdir(resolve(distDir, 'icons'), { recursive: true });
   await mkdir(resolve(distDir, 'sidepanel'), { recursive: true });
 
   const staticCopies = [
     ['manifest.json', 'manifest.json'],
+    ['icons/icon-16.png', 'icons/icon-16.png'],
+    ['icons/icon-32.png', 'icons/icon-32.png'],
+    ['icons/icon-48.png', 'icons/icon-48.png'],
+    ['icons/icon-128.png', 'icons/icon-128.png'],
     ['sidepanel/index.html', 'sidepanel/index.html'],
     ['sidepanel/styles.css', 'sidepanel/styles.css'],
   ];
@@ -57,6 +62,10 @@ async function build() {
 
   const outputs = [
     'manifest.json',
+    'icons/icon-16.png',
+    'icons/icon-32.png',
+    'icons/icon-48.png',
+    'icons/icon-128.png',
     'background/sw.js',
     'hooks/main-hooks.js',
     'sidepanel/index.html',

@@ -10,6 +10,11 @@ if (manifest.manifest_version !== 3) {
   throw new Error(`Expected manifest_version 3, got ${manifest.manifest_version}`);
 }
 
+const iconEntries = [
+  ...Object.entries(manifest.icons || {}),
+  ...Object.entries(typeof manifest.action?.default_icon === 'object' ? manifest.action.default_icon : {}),
+];
+
 const required = [
   'manifest.json',
   manifest.background?.service_worker,
@@ -17,10 +22,25 @@ const required = [
   'sidepanel/styles.css',
   'sidepanel/app.js',
   'hooks/main-hooks.js',
+  ...new Set(iconEntries.map(([, rel]) => rel)),
 ].filter(Boolean);
 
 for (const rel of required) {
   await fs.access(resolve(distDir, rel));
+}
+
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+for (const [sizeKey, rel] of iconEntries) {
+  const expected = Number(sizeKey);
+  const buf = await fs.readFile(resolve(distDir, rel));
+  if (buf.length < 24 || !buf.subarray(0, 8).equals(PNG_SIG) || buf.toString('ascii', 12, 16) !== 'IHDR') {
+    throw new Error(`Icon ${rel} is not a valid PNG`);
+  }
+  const width = buf.readUInt32BE(16);
+  const height = buf.readUInt32BE(20);
+  if (width !== expected || height !== expected) {
+    throw new Error(`Icon ${rel} has dimensions ${width}x${height}, expected ${expected}x${expected}`);
+  }
 }
 
 const sw = await fs.readFile(resolve(distDir, manifest.background.service_worker), 'utf8');

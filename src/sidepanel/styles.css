@@ -80,6 +80,20 @@ body {
   gap: 8px;
 }
 
+.title-brand {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.brand-logo {
+  display: block;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+
 h1 {
   margin: 0;
   font-size: 14px;
