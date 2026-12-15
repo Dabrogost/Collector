@@ -434,6 +434,7 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
         display,
         visibility,
         opacity: cs.opacity,
+        pointerEvents: cs.pointerEvents || '',
       },
       rect: {
         x: Math.round(rect.x),

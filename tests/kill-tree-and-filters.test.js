@@ -389,4 +389,32 @@ describe('kill-tree.js & filter-gen.js', () => {
     assert.match(rules, /\|\|vh\.atheizeparts\.com\/r7DcR4iVWnWD\/164638\$script,domain=catflix\.mov/);
     assert.doesNotMatch(rules, /_app\/immutable\/nodes\/0\.Jf34G0J5\.js/);
   });
+
+  it('excludes site navigation landmarks, pointer-events:none decorative overlays, and tiny non-ad fixed bars from Tier 4', () => {
+    const rules = generateSuggestedFilters({
+      session: { hostname: 'catflix.mov', initialHostname: 'catflix.mov', url: 'https://catflix.mov/' },
+      latestSnapshot: {
+        overlays: {
+          candidates: [
+            { tag: 'header', selector: 'header.site-header', reasons: ['fixed_high_z'], rect: { viewportCoverageRatio: 0.025 } },
+            { tag: 'nav', selector: 'nav.bottom-tabs', reasons: ['fixed_high_z'], rect: { viewportCoverageRatio: 0.012 } },
+            { tag: 'div', selector: 'div.snow', reasons: ['large_viewport_overlay'], computed: { pointerEvents: 'none' }, rect: { viewportCoverageRatio: 0.99 } },
+            { tag: 'div', selector: 'div.featured-info', reasons: ['large_viewport_overlay'], rect: { viewportCoverageRatio: 0.51 } },
+            { tag: 'div', selector: 'div.fixed.inset-x-0', reasons: ['fixed_high_z'], rect: { viewportCoverageRatio: 0 } },
+            // Real large fixed overlay without keyword (e.g. anti-adblock blocker wall) and keyword-matched banner must remain
+            { tag: 'div', selector: 'div.adblock-wall-backdrop', reasons: ['fixed_high_z', 'large_viewport_overlay'], rect: { viewportCoverageRatio: 0.9 } },
+            { tag: 'header', selector: 'header.sticky-ad-banner', reasons: ['fixed_high_z', 'ad_overlay_keyword'], rect: { viewportCoverageRatio: 0.08 } },
+          ],
+        },
+      },
+    });
+
+    assert.doesNotMatch(rules, /header\.site-header/);
+    assert.doesNotMatch(rules, /nav\.bottom-tabs/);
+    assert.doesNotMatch(rules, /div\.snow/);
+    assert.doesNotMatch(rules, /div\.featured-info/);
+    assert.doesNotMatch(rules, /div\.fixed\.inset-x-0/);
+    assert.match(rules, /catflix\.mov##div\.adblock-wall-backdrop/);
+    assert.match(rules, /catflix\.mov##header\.sticky-ad-banner/);
+  });
 });

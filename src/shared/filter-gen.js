@@ -35,7 +35,10 @@ const GENERIC_WRAPPER_RE = /(?:video-player__default-player|celebration__overlay
 const REAL_AD_OVERLAY_INDICATOR_RE =
   /(?:stream-display-ad|squeezeback|paywall|modal|consent|adunit|ad-slot|ad_slot)/i;
 const EXT_COSMETIC_NOISE_RE = /(?:^|[#.\s>])(?:seventv|grammarly|lastpass|1password|bitwarden)/i;
+const NON_AD_CHROME_SELECTOR_RE =
+  /(?:^|[#.\s_-])(?:site-header|header-reveal|bottom-tabs|navbar|nav-bar|featured-info|snow|confetti|decor|lights)(?:[.\s:>]|$)/i;
 const INLINE_TINY_TAGS = new Set(['button', 'img', 'span', 'a']);
+const LANDMARK_TAGS = new Set(['header', 'nav', 'footer', 'aside']);
 
 export function isValidCosmeticSelector(sel) {
   if (!sel || typeof sel !== 'string') return false;
@@ -50,20 +53,28 @@ export function isValidCosmeticSelector(sel) {
 export function isActionableCosmeticCandidate(candidate) {
   if (!candidate || !isValidCosmeticSelector(candidate.selector)) return false;
   const reasons = Array.isArray(candidate.reasons) ? candidate.reasons : [];
-  const hasOverlayReason =
-    reasons.includes('large_viewport_overlay') ||
-    reasons.includes('fixed_high_z') ||
-    reasons.includes('ad_overlay_keyword');
-  if (!hasOverlayReason) return false;
+  const hasAdKeyword = reasons.includes('ad_overlay_keyword');
+  const hasLarge = reasons.includes('large_viewport_overlay');
+  const hasFixedZ = reasons.includes('fixed_high_z');
+  if (!hasLarge && !hasFixedZ && !hasAdKeyword) return false;
 
-  const isKeywordOnly =
-    reasons.includes('ad_overlay_keyword') &&
-    !reasons.includes('large_viewport_overlay') &&
-    !reasons.includes('fixed_high_z');
-  if (isKeywordOnly) {
-    const tag = String(candidate.tag || '').toLowerCase();
-    const ratio = candidate.rect?.viewportCoverageRatio ?? 0;
-    if (INLINE_TINY_TAGS.has(tag) && ratio < 0.01) {
+  const tag = String(candidate.tag || '').toLowerCase();
+  const ratio = candidate.rect?.viewportCoverageRatio;
+  const hasRatio = typeof ratio === 'number';
+
+  if (hasAdKeyword && !hasLarge && !hasFixedZ) {
+    if (INLINE_TINY_TAGS.has(tag) && (ratio ?? 0) < 0.01) {
+      return false;
+    }
+  }
+
+  if (!hasAdKeyword) {
+    if (LANDMARK_TAGS.has(tag)) return false;
+    if (String(candidate.computed?.pointerEvents || '').toLowerCase() === 'none') {
+      return false;
+    }
+    if (NON_AD_CHROME_SELECTOR_RE.test(candidate.selector)) return false;
+    if (hasFixedZ && !hasLarge && hasRatio && ratio < 0.05 && !REAL_AD_OVERLAY_INDICATOR_RE.test(candidate.selector)) {
       return false;
     }
   }
