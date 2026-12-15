@@ -328,4 +328,65 @@ describe('kill-tree.js & filter-gen.js', () => {
     assert.match(rules, /\|\|www\.twitch\.tv\/r\/ts\/\$domain=twitch\.tv/);
     assert.match(rules, /! Anti-adblock bait targets probed \(\.adsbox\.stream-display-ad__wrapper\)/);
   });
+
+  it('promotes 3P malvertising loaders spawned by 1P bundles as top-level Kill Tree roots with DGA impact and Tier 1/2 rules', () => {
+    const privacyIntel = {
+      dgaDomains: [
+        { host: 'vh.atheizeparts.com', score: 75 },
+        { host: 'tort.excuditcycle.cfd', score: 55 },
+        { host: 'cursive.whorishcropped.rest', score: 55 },
+        { host: 'yz.woolderstrolld.qpon', score: 85 },
+      ],
+    };
+
+    const requests = [
+      {
+        url: 'https://catflix.mov/_app/immutable/nodes/0.Jf34G0J5.js',
+        resourceType: 'Script',
+        isThirdParty: false,
+        tags: ['script'],
+        initiator: { url: 'https://catflix.mov/', stack: [] },
+      },
+      {
+        url: 'https://vh.atheizeparts.com/r7DcR4iVWnWD/164638',
+        resourceType: 'Script',
+        isThirdParty: true,
+        tags: ['script'],
+        initiator: { url: 'https://catflix.mov/_app/immutable/nodes/0.Jf34G0J5.js', stack: [] },
+      },
+      {
+        url: 'https://tort.excuditcycle.cfd/0/abc',
+        resourceType: 'Fetch',
+        isThirdParty: true,
+        tags: ['xhr/fetch'],
+        initiator: { stack: [{ url: 'https://vh.atheizeparts.com/r7DcR4iVWnWD/164638', lineNumber: 1, columnNumber: 1 }] },
+      },
+      {
+        url: 'https://cursive.whorishcropped.rest/ping',
+        resourceType: 'Ping',
+        isThirdParty: true,
+        tags: [],
+        initiator: { stack: [{ url: 'https://vh.atheizeparts.com/r7DcR4iVWnWD/164638', lineNumber: 1, columnNumber: 1 }] },
+      },
+      {
+        url: 'https://yz.woolderstrolld.qpon/cx/redir',
+        resourceType: 'Document',
+        isThirdParty: true,
+        tags: ['document'],
+        initiator: { stack: [{ url: 'https://vh.atheizeparts.com/r7DcR4iVWnWD/164638', lineNumber: 1, columnNumber: 1 }] },
+      },
+    ];
+
+    const session = { hostname: 'catflix.mov', initialHostname: 'catflix.mov', url: 'https://catflix.mov/' };
+    const kt = buildKillTree({ session, requests, privacyIntel });
+    const malRoot = kt.roots.find((r) => r.scriptUrl === 'https://vh.atheizeparts.com/r7DcR4iVWnWD/164638');
+    assert.ok(malRoot);
+    assert.equal(malRoot.safeToBlockHint, 'high');
+    assert.equal(malRoot.adOrBlockedRequests, 3);
+
+    const rules = generateSuggestedFilters({ session, requests, privacyIntel, killTree: kt });
+    assert.match(rules, /\|\|vh\.atheizeparts\.com\^\$third-party/);
+    assert.match(rules, /\|\|vh\.atheizeparts\.com\/r7DcR4iVWnWD\/164638\$script,domain=catflix\.mov/);
+    assert.doesNotMatch(rules, /_app\/immutable\/nodes\/0\.Jf34G0J5\.js/);
+  });
 });

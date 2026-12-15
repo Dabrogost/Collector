@@ -638,5 +638,28 @@ describe('summary.js & bundle layout', () => {
     assert.match(md, /https:\/\/video\.example\.com\/player\.js/);
     // Duplicate cosmetic selector should appear only once
     assert.equal((md.match(/example\.com###paywall-modal/g) || []).length, 1);
+
+    // Cross-origin top-frame hijack navigation renders in Section 1 while keeping initialHostname
+    const hijackMd = generateSummaryMarkdown({
+      session: {
+        ...sampleData.session,
+        hostname: 'catflix.mov',
+        initialHostname: 'catflix.mov',
+        finalHostname: 'heroora.com',
+        topNavigations: [
+          {
+            fromHost: 'catflix.mov',
+            toHost: 'heroora.com',
+            toUrl: 'https://heroora.com/arrow.html',
+            timestamp: 1700000005000,
+          },
+        ],
+      },
+      requests: [],
+      scripts: [],
+      events: [],
+    });
+    assert.match(hijackMd, /# RE & Ad-Block Summary: catflix\.mov/);
+    assert.match(hijackMd, /\*\*Cross-Origin Top-Frame Redirects \(1\):\*\* `catflix\.mov` -> `https:\/\/heroora\.com\/arrow\.html`/);
   });
 });

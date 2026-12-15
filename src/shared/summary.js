@@ -159,12 +159,18 @@ export function generateSummaryMarkdown({
   const swList = Array.isArray(storage.serviceWorkers) ? storage.serviceWorkers : [];
 
   // 1. Capture Metadata
-  lines.push(`# RE & Ad-Block Summary: ${session?.hostname || 'unknown-host'}`);
+  const effectiveHost = session?.initialHostname || session?.hostname || 'unknown-host';
+  lines.push(`# RE & Ad-Block Summary: ${effectiveHost}`);
   lines.push('');
   lines.push('## 1. Capture Metadata');
   lines.push('');
   lines.push(`- **URL:** \`${session?.url || 'N/A'}\``);
-  lines.push(`- **Hostname:** \`${session?.hostname || 'unknown-host'}\``);
+  lines.push(`- **Hostname:** \`${effectiveHost}\``);
+  if (Array.isArray(session?.topNavigations) && session.topNavigations.length > 0) {
+    lines.push(
+      `- **Cross-Origin Top-Frame Redirects (${session.topNavigations.length}):** ${session.topNavigations.slice(0, 5).map((n) => `\`${mdCell(n.fromHost)}\` -> \`${mdCell(truncateString(n.toUrl, 120))}\``).join('; ')}`,
+    );
+  }
   lines.push(`- **Session ID:** \`${session?.id || 'N/A'}\``);
   lines.push(`- **Started:** ${session?.startedAt ? new Date(session.startedAt).toISOString() : 'N/A'}`);
   lines.push(`- **Ended:** ${session?.endedAt ? new Date(session.endedAt).toISOString() : 'N/A'}`);
@@ -485,7 +491,7 @@ export function generateSummaryMarkdown({
   // 10. Ad-Block Filter & Scriptlet Leads
   lines.push('## 10. Ad-Block Filter & Scriptlet Leads');
   lines.push('');
-  const pageDomain = getRegistrableDomain(session?.hostname || '') || session?.hostname || 'example.com';
+  const pageDomain = getRegistrableDomain(effectiveHost) || effectiveHost || 'example.com';
   const unblockedAdDomains = Array.from(
     new Set(
       domainRows

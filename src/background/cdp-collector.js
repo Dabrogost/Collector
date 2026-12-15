@@ -7,6 +7,7 @@ import {
 } from '../shared/util.js';
 import {
   getHostname,
+  getRegistrableDomain,
   isThirdParty,
   shouldCaptureBody,
   inferExtension,
@@ -104,6 +105,10 @@ function patchActiveSession(sessionId, updaterFn) {
   return op;
 }
 
+function isInternalCollectorScriptUrl(url) {
+  return String(url || '').startsWith('__devtools_re_collector_internal__/');
+}
+
 function flattenInitiator(initiator) {
   if (!initiator || typeof initiator !== 'object') {
     return { type: 'other', url: '', lineNumber: null, columnNumber: null, stack: [] };
@@ -111,11 +116,13 @@ function flattenInitiator(initiator) {
   const frames = [];
   let stack = initiator.stack;
   let depth = 0;
-  while (stack && depth < 3) {
+  while (stack && depth < 5) {
     for (const f of stack.callFrames || []) {
+      const fUrl = String(f.url || '');
+      if (isInternalCollectorScriptUrl(fUrl)) continue;
       frames.push({
         functionName: truncateString(f.functionName || '(anonymous)', 160),
-        url: truncateString(f.url || '', 500),
+        url: truncateString(fUrl, 500),
         lineNumber: typeof f.lineNumber === 'number' ? f.lineNumber : null,
         columnNumber: typeof f.columnNumber === 'number' ? f.columnNumber : null,
       });
@@ -126,13 +133,90 @@ function flattenInitiator(initiator) {
     depth += 1;
   }
 
+  const rawInitUrl = String(initiator.url || '');
+  const useInitUrl = Boolean(rawInitUrl) && !isInternalCollectorScriptUrl(rawInitUrl);
   return {
     type: initiator.type || 'other',
-    url: truncateString(initiator.url || frames[0]?.url || '', 500),
-    lineNumber: typeof initiator.lineNumber === 'number' ? initiator.lineNumber : (frames[0]?.lineNumber ?? null),
-    columnNumber: typeof initiator.columnNumber === 'number' ? initiator.columnNumber : (frames[0]?.columnNumber ?? null),
+    url: truncateString(useInitUrl ? rawInitUrl : frames[0]?.url || '', 500),
+    lineNumber:
+      useInitUrl && typeof initiator.lineNumber === 'number'
+        ? initiator.lineNumber
+        : (frames[0]?.lineNumber ?? null),
+    columnNumber:
+      useInitUrl && typeof initiator.columnNumber === 'number'
+        ? initiator.columnNumber
+        : (frames[0]?.columnNumber ?? null),
     stack: frames,
   };
+}
+
+async function recordTopFrameNavigation(sessionId, active, nextUrl, mainFrameId = null) {
+  const nextHost = sanitizeHostname(getHostname(nextUrl) || active.hostname);
+  const initialHost = active.initialHostname || active.hostname || '';
+  const initialReg = getRegistrableDomain(initialHost) || initialHost;
+  const nextReg = getRegistrableDomain(nextHost) || nextHost;
+  const isUnsetInitial = !initialHost || initialHost === 'unknown-host' || initialHost === 'newtab';
+  const isCrossOriginHijack = !isUnsetInitial && Boolean(nextReg && initialReg && nextReg !== initialReg);
+
+  if (isCrossOriginHijack) {
+    const navEntry = {
+      fromUrl: truncateString(active.finalUrl || active.url || '', 500),
+      toUrl: truncateString(nextUrl, 500),
+      fromHost: active.finalHostname || active.hostname || initialHost,
+      toHost: nextHost,
+      timestamp: Date.now(),
+    };
+    await patchActiveSession(sessionId, (cur) => ({
+      ...cur,
+      ...(mainFrameId ? { mainFrameId } : {}),
+      finalUrl: nextUrl,
+      finalHostname: nextHost,
+    }));
+    await updateSession(sessionId, (s) => {
+      if (!s) return null;
+      const list = Array.isArray(s.topNavigations) ? [...s.topNavigations] : [];
+      if (list.length < 20) list.push(navEntry);
+      return {
+        ...s,
+        hostname: s.initialHostname || s.hostname,
+        finalUrl: nextUrl,
+        finalHostname: nextHost,
+        topNavigations: list,
+      };
+    });
+    await addEvent({
+      sessionId,
+      kind: 'navigation',
+      crossOrigin: true,
+      fromHost: navEntry.fromHost,
+      toHost: nextHost,
+      toUrl: navEntry.toUrl,
+      timestamp: navEntry.timestamp,
+    });
+    return;
+  }
+
+  await patchActiveSession(sessionId, (cur) => ({
+    ...cur,
+    ...(mainFrameId ? { mainFrameId } : {}),
+    url: nextUrl,
+    hostname: nextHost,
+    finalUrl: nextUrl,
+    finalHostname: nextHost,
+    ...(isUnsetInitial ? { initialUrl: nextUrl, initialHostname: nextHost } : {}),
+  }));
+  await updateSession(sessionId, (s) =>
+    s
+      ? {
+          ...s,
+          url: nextUrl,
+          hostname: nextHost,
+          finalUrl: nextUrl,
+          finalHostname: nextHost,
+          ...(isUnsetInitial ? { initialUrl: nextUrl, initialHostname: nextHost } : {}),
+        }
+      : null,
+  );
 }
 
 function extractHeaderCaseInsensitive(headersObj, targetName) {
@@ -315,6 +399,11 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
     url: tab.url || '',
     title: tab.title || '',
     hostname,
+    initialUrl: tab.url || '',
+    initialHostname: hostname,
+    finalUrl: tab.url || '',
+    finalHostname: hostname,
+    topNavigations: [],
     startedAt,
     endedAt: null,
     status: 'recording',
@@ -347,6 +436,10 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
       sessionId,
       tabId,
       hostname,
+      initialHostname: hostname,
+      initialUrl: tab.url || '',
+      finalHostname: hostname,
+      finalUrl: tab.url || '',
       url: tab.url || '',
       mainFrameId: null,
       hasInitialHtml: false,
@@ -630,14 +723,7 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
         }
         break;
       }
-      const nextHost = sanitizeHostname(getHostname(frame.url) || active.hostname);
-      await patchActiveSession(sessionId, (cur) => ({
-        ...cur,
-        mainFrameId: frame.id,
-        url: frame.url,
-        hostname: nextHost,
-      }));
-      await updateSession(sessionId, (s) => (s ? { ...s, url: frame.url, hostname: nextHost } : null));
+      await recordTopFrameNavigation(sessionId, active, frame.url, frame.id);
       onTelemetryChange?.(sessionId);
       break;
     }
@@ -646,13 +732,7 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
       if (source.sessionId) break;
       const nextUrl = params?.url;
       if (nextUrl && (!active.mainFrameId || params.frameId === active.mainFrameId)) {
-        const nextHost = sanitizeHostname(getHostname(nextUrl) || active.hostname);
-        await patchActiveSession(sessionId, (cur) => ({
-          ...cur,
-          url: nextUrl,
-          hostname: nextHost,
-        }));
-        await updateSession(sessionId, (s) => (s ? { ...s, url: nextUrl, hostname: nextHost } : null));
+        await recordTopFrameNavigation(sessionId, active, nextUrl, null);
         onTelemetryChange?.(sessionId);
       }
       break;

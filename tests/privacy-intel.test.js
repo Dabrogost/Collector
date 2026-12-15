@@ -498,4 +498,102 @@ describe('privacy-intel.js', () => {
     assert.equal(report.ssaiManifests.cueTriggerCount, 1);
     assert.ok(report.ssaiManifests.stitchedAdCount >= 2);
   });
+
+  it('catches obfuscated malvertising loaders and ephemeral C2 domains while excluding Cloudflare Workers stream hosts and anycast IPs', () => {
+    const report = analyzePrivacyAndTracking({
+      session: { hostname: 'catflix.mov', initialHostname: 'catflix.mov' },
+      requests: [
+        // 1P backend sharing Cloudflare anycast IP with static.cloudflareinsights.com
+        {
+          url: 'https://backend.catflix.mov/api/config',
+          isThirdParty: false,
+          remoteIPAddress: '186.247.38.42',
+          securityDetails: { subjectName: 'catflix.mov', sanList: ['catflix.mov'] },
+        },
+        {
+          url: 'https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092',
+          isThirdParty: true,
+          resourceType: 'Script',
+          tags: ['script', 'ad/tracker-keyword'],
+          remoteIPAddress: '186.247.38.42',
+        },
+        // Video-stream & API Cloudflare Workers without ad-tech signals must NOT be flagged as DGA
+        {
+          url: 'https://zcdn3.chandlerjaramillojxcs.workers.dev/play/abc',
+          isThirdParty: true,
+          resourceType: 'Fetch',
+          mimeType: 'application/vnd.apple.mpegurl',
+          tags: ['xhr/fetch', 'manifest'],
+        },
+        {
+          url: 'https://epfopf2vba.chandlerjaramillojxcs.workers.dev/3/discover/movie',
+          isThirdParty: true,
+          resourceType: 'Fetch',
+          tags: ['xhr/fetch'],
+          initiator: { url: 'https://catflix.mov/worker-origin-rewrite.js', stack: [] },
+        },
+        {
+          url: 'https://sub.vdrk.site/v1/movie/1137888',
+          isThirdParty: true,
+          resourceType: 'Fetch',
+          tags: ['xhr/fetch'],
+          initiator: { url: 'https://catflix.mov/worker-origin-rewrite.js', stack: [] },
+        },
+        // Hostile 3P obfuscated loader + ephemeral TLD C2 chain + BounceTrackingIssue
+        {
+          url: 'https://vh.atheizeparts.com/r7DcR4iVWnWD/164638',
+          isThirdParty: true,
+          resourceType: 'Script',
+          tags: ['script'],
+          initiator: { url: 'https://catflix.mov/_app/immutable/nodes/0.Jf34G0J5.js', stack: [] },
+        },
+        {
+          url: 'https://tort.excuditcycle.cfd/0/Sk8_X0UUPY1RVmew_l2*SqQGy0Zk3pdD',
+          isThirdParty: true,
+          resourceType: 'Fetch',
+          tags: ['xhr/fetch'],
+          initiator: { stack: [{ url: 'https://vh.atheizeparts.com/r7DcR4iVWnWD/164638', lineNumber: 1, columnNumber: 1 }] },
+        },
+        {
+          url: 'https://cursive.whorishcropped.rest/aOQBHVKQTK3EKA36',
+          isThirdParty: true,
+          resourceType: 'Ping',
+          tags: [],
+          initiator: { stack: [{ url: 'https://vh.atheizeparts.com/r7DcR4iVWnWD/164638', lineNumber: 1, columnNumber: 1 }] },
+        },
+        {
+          url: 'https://yz.woolderstrolld.qpon/cx/SDJniz2BgXSVYljvX',
+          isThirdParty: true,
+          resourceType: 'Document',
+          tags: ['document'],
+          initiator: { stack: [{ url: 'https://vh.atheizeparts.com/r7DcR4iVWnWD/164638', lineNumber: 1, columnNumber: 1 }] },
+        },
+      ],
+      scripts: [
+        { url: 'https://catflix.mov/vendor/cap.js', obfuscationScore: 40 },
+        { url: 'https://vh.atheizeparts.com/r7DcR4iVWnWD/164638', obfuscationScore: 50 },
+      ],
+      events: [
+        { kind: 'audit', code: 'BounceTrackingIssue', summary: 'sites=woolderstrolld.qpon' },
+      ],
+    });
+
+    assert.equal(report.cnameAndInfra.suspects.length, 0);
+
+    const dgaHosts = report.dgaDomains.map((d) => d.host);
+    assert.ok(dgaHosts.includes('vh.atheizeparts.com'));
+    assert.ok(dgaHosts.includes('tort.excuditcycle.cfd'));
+    assert.ok(dgaHosts.includes('cursive.whorishcropped.rest'));
+    assert.ok(dgaHosts.includes('yz.woolderstrolld.qpon'));
+
+    assert.ok(!dgaHosts.includes('zcdn3.chandlerjaramillojxcs.workers.dev'));
+    assert.ok(!dgaHosts.includes('epfopf2vba.chandlerjaramillojxcs.workers.dev'));
+    assert.ok(!dgaHosts.includes('sub.vdrk.site'));
+    assert.ok(!dgaHosts.includes('static.cloudflareinsights.com'));
+
+    const loader = report.dgaDomains.find((d) => d.host === 'vh.atheizeparts.com');
+    assert.ok(loader.signals.includes('serves_obfuscated_script'));
+    assert.ok(loader.signals.includes('obfuscated_zone_path'));
+    assert.ok(loader.signals.includes('spawns_dga_domains'));
+  });
 });

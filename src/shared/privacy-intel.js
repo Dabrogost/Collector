@@ -133,6 +133,23 @@ const MAJOR_BENIGN_REG_DOMAINS = new Set([
   'ttvnw.net',
   'live-video.net',
   'jtvnw.net',
+  'cloudflareinsights.com',
+]);
+
+const PAAS_HOSTING_SUFFIXES = new Set([
+  'workers.dev',
+  'pages.dev',
+  'vercel.app',
+  'netlify.app',
+  'github.io',
+  'herokuapp.com',
+  'appspot.com',
+  'azurewebsites.net',
+]);
+
+const SHARED_ANYCAST_TRACKER_DOMAINS = new Set([
+  'cloudflareinsights.com',
+  'cloudflare.com',
 ]);
 
 function isBenignDomain(host, regDomain) {
@@ -164,6 +181,12 @@ const EPHEMERAL_TLDS = new Set([
   'buzz',
   'club',
   'cfd',
+  'cyou',
+  'qpon',
+  'bid',
+  'win',
+  'quest',
+  'monster',
   'sbs',
   'shop',
   'online',
@@ -173,6 +196,27 @@ const EPHEMERAL_TLDS = new Set([
   'rest',
   'icu',
 ]);
+
+export function extractBounceTrackingDomains(events = []) {
+  const domains = new Set();
+  for (const ev of events) {
+    if (ev?.kind !== 'audit' || ev.code !== 'BounceTrackingIssue') continue;
+    const rawSites = [];
+    if (Array.isArray(ev.details?.sites)) {
+      rawSites.push(...ev.details.sites);
+    }
+    const summaryMatch = String(ev.summary || '').match(/sites=([^\s|]+)/i);
+    if (summaryMatch) {
+      rawSites.push(...summaryMatch[1].split(','));
+    }
+    for (const s of rawSites) {
+      const clean = String(s || '').trim().toLowerCase();
+      if (!clean) continue;
+      domains.add(getRegistrableDomain(clean) || clean);
+    }
+  }
+  return domains;
+}
 
 const OBFUSCATED_COOKIE_NAME_RE = /^(?:img_|[a-z]{1,4}_)[a-z0-9]{16,}$/i;
 
@@ -520,7 +564,7 @@ function buildAntiAdblockProbesReport(events) {
 }
 
 function buildCnameAndInfraReport(session, requests) {
-  const pageHost = (session?.hostname || '').toLowerCase();
+  const pageHost = (session?.initialHostname || session?.hostname || '').toLowerCase();
   const pageReg = getRegistrableDomain(pageHost) || pageHost;
   const thirdPartyStats = new Map();
   for (const req of requests) {
@@ -558,7 +602,7 @@ function buildCnameAndInfraReport(session, requests) {
         ipIndex.set(ip, ipEntry);
       }
       if (isFpSub) ipEntry.firstPartySubdomains.add(host);
-      if (req.isThirdParty) {
+      if (req.isThirdParty && !SHARED_ANYCAST_TRACKER_DOMAINS.has(getRegistrableDomain(host))) {
         const st = thirdPartyStats.get(host);
         if (st && (st.blocked > 0 || (st.total > 0 && st.adTagged / st.total >= 0.5))) {
           ipEntry.thirdPartyAdOrBlocked.add(host);
@@ -1193,12 +1237,22 @@ function buildUnpackedPayloadsReport(events) {
 }
 
 function buildDgaDomainsReport(session, requests, scripts, events, idExfiltration) {
-  const pageHost = (session?.hostname || '').toLowerCase();
+  const pageHost = (session?.initialHostname || session?.hostname || '').toLowerCase();
   const pageReg = getRegistrableDomain(pageHost) || pageHost;
 
-  const obfuscatedScriptUrls = new Set(
-    (scripts || []).filter((s) => (s.obfuscationScore || 0) >= 40 && s.url).map((s) => s.url),
-  );
+  const obfuscatedScriptUrls = new Set();
+  const obfuscatedScriptHosts = new Set();
+  for (const s of scripts || []) {
+    if ((s.obfuscationScore || 0) >= 40 && s.url) {
+      obfuscatedScriptUrls.add(s.url);
+      const sh = getHostname(s.url);
+      if (sh && getRegistrableDomain(sh) !== pageReg) {
+        obfuscatedScriptHosts.add(sh);
+      }
+    }
+  }
+
+  const bounceTrackingDomains = extractBounceTrackingDomains(events);
 
   const obfuscatedCookieHosts = new Set();
   for (const ev of events) {
@@ -1237,15 +1291,28 @@ function buildDgaDomainsReport(session, requests, scripts, events, idExfiltratio
         publisherPathPattern: '',
         obfCookie: obfuscatedCookieHosts.has(regDomain) || obfuscatedCookieHosts.has(host),
         obfInitiator: false,
+        servesManifest: false,
+        servesObfScript: obfuscatedScriptHosts.has(host),
+        bounceAudit: bounceTrackingDomains.has(regDomain) || bounceTrackingDomains.has(host),
+        hasZonePath: false,
+        spawnsDgaDomains: false,
+        initiatorHosts: new Set(),
       };
       hostStats.set(host, entry);
     }
     entry.requestCount += 1;
     if (isBlockedByClient(req)) entry.blockedCount += 1;
+    if (isManifestRequest(req)) entry.servesManifest = true;
 
     try {
       const u = new URL(req.url);
       if (!entry.samplePath && u.pathname) entry.samplePath = truncateString(u.pathname, 140);
+      if (
+        /^\/[A-Za-z0-9_-]{8,}\/\d{4,}(?:\/|$)/.test(u.pathname) ||
+        /[A-Za-z0-9_-]{20,}\*[A-Za-z0-9_-]{8,}/.test(u.pathname)
+      ) {
+        entry.hasZonePath = true;
+      }
       const lowerPath = u.pathname.toLowerCase();
       if (!entry.publisherPathPattern && pageReg) {
         const markers = [pageHost, pageReg].filter(Boolean);
@@ -1269,15 +1336,19 @@ function buildDgaDomainsReport(session, requests, scripts, events, idExfiltratio
     }
 
     const initUrl = extractCallerScriptFromStack(req.initiator?.stack) || req.initiator?.url || '';
+    const initHost = getHostname(initUrl);
+    if (initHost) entry.initiatorHosts.add(initHost);
     if (
       (initUrl && obfuscatedScriptUrls.has(initUrl)) ||
+      (initHost && obfuscatedScriptHosts.has(initHost)) ||
       (req.initiator?.type === 'script' && !initUrl && Array.isArray(req.initiator?.stack) && req.initiator.stack.length > 0)
     ) {
       entry.obfInitiator = true;
     }
   }
 
-  const suspects = [];
+  // Pass 1: score individual hosts
+  const evaluated = [];
   for (const entry of hostStats.values()) {
     const signals = [];
     let score = 0;
@@ -1285,7 +1356,9 @@ function buildDgaDomainsReport(session, requests, scripts, events, idExfiltratio
     const regParts = entry.regDomain.split('.');
     const regLabel = regParts[0] || '';
     const tld = regParts[regParts.length - 1] || '';
-    const labels = entry.host.split('.').slice(0, -1);
+    const hostParts = entry.host.split('.').filter(Boolean);
+    const lastTwoLabels = hostParts.length >= 2 ? hostParts.slice(-2).join('.') : entry.regDomain;
+    const labels = hostParts.slice(0, -1);
 
     const hasHighEntropy = labels.some((lbl) => {
       if (lbl.length < 10) return false;
@@ -1333,9 +1406,64 @@ function buildDgaDomainsReport(session, requests, scripts, events, idExfiltratio
       score += 25;
     }
 
+    if (entry.servesObfScript) {
+      signals.push('serves_obfuscated_script');
+      score += 30;
+    }
+
+    if (entry.bounceAudit) {
+      signals.push('bounce_tracking_audit');
+      score += 30;
+    }
+
+    if (entry.hasZonePath) {
+      signals.push('obfuscated_zone_path');
+      score += 15;
+    }
+
     if (exfilDomains.has(entry.host)) {
       signals.push('id_exfiltration_source');
       score += 25;
+    }
+
+    evaluated.push({ entry, signals, score, tld, lastTwoLabels });
+  }
+
+  // Pass 2: credit 3P loader hosts that spawned DGA / ephemeral-TLD children
+  for (const item of evaluated) {
+    if (item.score >= 40 || EPHEMERAL_TLDS.has(item.tld)) {
+      for (const callerHost of item.entry.initiatorHosts) {
+        if (callerHost !== item.entry.host && hostStats.has(callerHost)) {
+          hostStats.get(callerHost).spawnsDgaDomains = true;
+        }
+      }
+    }
+  }
+
+  const suspects = [];
+  for (const item of evaluated) {
+    const { entry, signals, lastTwoLabels } = item;
+    let { score } = item;
+    if (entry.spawnsDgaDomains) {
+      signals.push('spawns_dga_domains');
+      score += 30;
+    }
+
+    const hasBehavioralSignal =
+      entry.obfCookie ||
+      entry.obfInitiator ||
+      entry.servesObfScript ||
+      entry.spawnsDgaDomains ||
+      entry.bounceAudit ||
+      Boolean(entry.publisherPathPattern) ||
+      exfilDomains.has(entry.host) ||
+      entry.blockedCount > 0;
+
+    if (entry.servesManifest && !entry.obfCookie && !entry.servesObfScript && !entry.spawnsDgaDomains && !entry.bounceAudit) {
+      continue;
+    }
+    if (PAAS_HOSTING_SUFFIXES.has(lastTwoLabels) && !hasBehavioralSignal) {
+      continue;
     }
 
     if (score >= 40) {
@@ -1384,6 +1512,7 @@ export function analyzePrivacyAndTracking({
     dgaDomains: buildDgaDomainsReport(session, requests, scripts, events, idExfiltration),
     firstPartyAdProxies: buildFirstPartyAdProxiesReport(session, requests),
     ssaiManifests: buildSsaiManifestReport(requests, bodiesByHash),
+    topNavigations: Array.isArray(session?.topNavigations) ? session.topNavigations : [],
     domTracking: {
       pixels: Array.isArray(trackingElements.pixels) ? trackingElements.pixels : [],
       hiddenIframes: Array.isArray(trackingElements.hiddenIframes) ? trackingElements.hiddenIframes : [],

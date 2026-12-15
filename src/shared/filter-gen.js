@@ -99,7 +99,7 @@ export function generateSuggestedFilters({
   privacyIntel = null,
   killTree = null,
 } = {}) {
-  const pageHost = (session?.hostname || 'example.com').toLowerCase();
+  const pageHost = (session?.initialHostname || session?.hostname || 'example.com').toLowerCase();
   const pageDomain = getRegistrableDomain(pageHost) || pageHost;
   const lines = [];
   const emittedRules = new Set();

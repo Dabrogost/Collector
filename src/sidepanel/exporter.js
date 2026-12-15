@@ -43,7 +43,8 @@ export function buildBundleFiles({
   initialHtml = null,
   latestSnapshot = null,
 }) {
-  const hostnameSegment = sanitizeHostname(session?.hostname || 'unknown-host');
+  const effectiveHostname = session?.initialHostname || session?.hostname || 'unknown-host';
+  const hostnameSegment = sanitizeHostname(effectiveHostname);
   const timestampSegment = sanitizePathSegment(
     formatSessionTimestamp(session?.startedAt || Date.now()),
   );
@@ -87,7 +88,14 @@ export function buildBundleFiles({
     id: session?.id || '',
     url: session?.url || '',
     title: session?.title || '',
-    hostname: session?.hostname || hostnameSegment,
+    hostname: effectiveHostname,
+    initialUrl: session?.initialUrl || session?.url || '',
+    ...(session?.finalUrl && session.finalUrl !== (session?.initialUrl || session?.url)
+      ? { finalUrl: session.finalUrl, finalHostname: session.finalHostname || '' }
+      : {}),
+    ...(Array.isArray(session?.topNavigations) && session.topNavigations.length > 0
+      ? { topNavigations: session.topNavigations }
+      : {}),
     startedAt: session?.startedAt || null,
     startedAtIso: session?.startedAt ? new Date(session.startedAt).toISOString() : null,
     endedAt: session?.endedAt || null,

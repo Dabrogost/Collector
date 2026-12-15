@@ -1,8 +1,9 @@
 import { getHostname, getRegistrableDomain } from './classify.js';
 import { mergeChildTargetEvents, truncateString } from './util.js';
-import { extractCallerScriptFromStack } from './privacy-intel.js';
+import { extractCallerScriptFromStack, extractBounceTrackingDomains } from './privacy-intel.js';
 
-const CORE_FIRST_PARTY_PATH_RE = /\/(?:_next\/static\/|ytmainappweb\/|js\/concat\b|player_es6|amazon-ivs-wasmworker|player-core)/i;
+const CORE_FIRST_PARTY_PATH_RE =
+  /\/(?:_next\/static\/|_app\/immutable\/|ytmainappweb\/|js\/concat\b|player_es6|amazon-ivs-wasmworker|player-core)/i;
 
 function isBlockedByClient(req) {
   return Boolean(req?.failed) && /ERR_BLOCKED_BY_CLIENT/i.test(String(req?.errorText || ''));
@@ -27,10 +28,6 @@ function pickRealInitiatorUrl(req) {
   return '';
 }
 
-function isAdOrBlocked(req) {
-  return isBlockedByClient(req) || (req?.tags || []).includes('ad/tracker-keyword');
-}
-
 /**
  * Build the root-cause dependency Kill Tree from script initiators, spawned scripts,
  * child OOPIFs, downstream requests, redirect sync chains, and privacy hook callers.
@@ -43,9 +40,23 @@ export function buildKillTree({
   events = [],
   privacyIntel = null,
 } = {}) {
-  const pageHost = (session?.hostname || '').toLowerCase();
+  const pageHost = (session?.initialHostname || session?.hostname || '').toLowerCase();
   const pageReg = getRegistrableDomain(pageHost) || pageHost;
-  const pageDocBase = normalizeScriptUrl(session?.url || '');
+  const pageDocBase = normalizeScriptUrl(session?.initialUrl || session?.url || '');
+  const dgaHostSet = new Set(
+    (privacyIntel?.dgaDomains || []).map((d) => d?.host).filter(Boolean),
+  );
+  const bounceDomainSet = extractBounceTrackingDomains(events);
+  const isAdOrBlocked = (req) => {
+    if (isBlockedByClient(req) || (req?.tags || []).includes('ad/tracker-keyword')) {
+      return true;
+    }
+    const rHost = getHostname(req?.url);
+    if (!rHost) return false;
+    if (dgaHostSet.has(rHost)) return true;
+    const rReg = getRegistrableDomain(rHost) || rHost;
+    return bounceDomainSet.has(rReg) || bounceDomainSet.has(rHost);
+  };
   const pageOriginUrls = new Set(
     pageHost
       ? [
@@ -134,10 +145,15 @@ export function buildKillTree({
     ensureDirectList(caller).push(req);
 
     if (isScriptReq && reqUrl !== caller && !isPageDocumentUrl(reqUrl)) {
-      if (!firstSeenOrder.has(reqUrl)) firstSeenOrder.set(reqUrl, reqSeq++);
-      if (!spawnedScriptsGraph.has(caller)) spawnedScriptsGraph.set(caller, new Set());
-      spawnedScriptsGraph.get(caller).add(reqUrl);
-      spawnedScriptSet.add(reqUrl);
+      const callerReg = getRegistrableDomain(getHostname(caller));
+      const childReg = getRegistrableDomain(getHostname(reqUrl));
+      const isCrossOrigin3pSpawn = Boolean(pageReg && callerReg === pageReg && childReg && childReg !== pageReg);
+      if (!isCrossOrigin3pSpawn) {
+        if (!firstSeenOrder.has(reqUrl)) firstSeenOrder.set(reqUrl, reqSeq++);
+        if (!spawnedScriptsGraph.has(caller)) spawnedScriptsGraph.set(caller, new Set());
+        spawnedScriptsGraph.get(caller).add(reqUrl);
+        spawnedScriptSet.add(reqUrl);
+      }
     }
 
     if (req.resourceType === 'Document' && reqUrl !== caller && !isPageDocumentUrl(reqUrl)) {
