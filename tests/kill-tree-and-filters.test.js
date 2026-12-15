@@ -264,10 +264,28 @@ describe('kill-tree.js & filter-gen.js', () => {
           tags: ['xhr/fetch', 'ad/tracker-keyword'],
           initiator: { stack: [{ url: 'https://assets.twitch.tv/assets/amazon-ivs-wasmworker.min-abc123.js', lineNumber: 1, columnNumber: 1 }] },
         },
+        // Same loader URL with distinct query strings must collapse into one root
+        {
+          url: 'https://track.adserver.net/px?1',
+          resourceType: 'Image',
+          isThirdParty: true,
+          tags: ['ad/tracker-keyword'],
+          initiator: { stack: [{ url: 'https://www.twitch.tv/r/ts/?s=1', lineNumber: 1, columnNumber: 1 }] },
+        },
+        {
+          url: 'https://track.adserver.net/px?2',
+          resourceType: 'Image',
+          isThirdParty: true,
+          tags: ['ad/tracker-keyword'],
+          initiator: { stack: [{ url: 'https://www.twitch.tv/r/ts/?s=2', lineNumber: 1, columnNumber: 1 }] },
+        },
       ],
     });
 
     assert.ok(!kt.roots.some((r) => r.scriptUrl === 'https://www.twitch.tv/'));
+    const rtsRoots = kt.roots.filter((r) => r.scriptUrl === 'https://www.twitch.tv/r/ts/');
+    assert.equal(rtsRoots.length, 1);
+    assert.equal(rtsRoots[0].totalDownstreamRequests, 2);
     const ivsRoot = kt.roots.find((r) => r.scriptUrl.includes('amazon-ivs-wasmworker'));
     assert.ok(ivsRoot);
     assert.equal(ivsRoot.safeToBlockHint, 'caution');
@@ -281,7 +299,9 @@ describe('kill-tree.js & filter-gen.js', () => {
             { selector: 'div.wrapper > div.InjectLayout:nth-of-…', reasons: ['ad_overlay_keyword'] },
             { selector: '#seventv-root', reasons: ['fixed_high_z'] },
             { selector: 'div.video-player__default-player', reasons: ['ad_overlay_keyword'] },
-            { selector: 'div.stream-display-ad__wrapper_squeezeback', reasons: ['ad_overlay_keyword'] },
+            { tag: 'button', selector: 'button.ScCoreButton-sc-ocjdkq-0.jRpFkX', reasons: ['ad_overlay_keyword'], rect: { viewportCoverageRatio: 0.0017 } },
+            { tag: 'img', selector: 'span > img.chat-line__message--emote', reasons: ['ad_overlay_keyword'], rect: { viewportCoverageRatio: 0.0002 } },
+            { tag: 'div', selector: 'div.stream-display-ad__wrapper_squeezeback', reasons: ['ad_overlay_keyword'], rect: { viewportCoverageRatio: 0.54 } },
           ],
         },
       },
@@ -302,6 +322,8 @@ describe('kill-tree.js & filter-gen.js', () => {
     assert.doesNotMatch(rules, /nth-of-…/);
     assert.doesNotMatch(rules, /#seventv-root/);
     assert.doesNotMatch(rules, /video-player__default-player/);
+    assert.doesNotMatch(rules, /ScCoreButton-sc-ocjdkq-0/);
+    assert.doesNotMatch(rules, /chat-line__message--emote/);
     assert.match(rules, /twitch\.tv##div\.stream-display-ad__wrapper_squeezeback/);
     assert.match(rules, /\|\|www\.twitch\.tv\/r\/ts\/\$domain=twitch\.tv/);
     assert.match(rules, /! Anti-adblock bait targets probed \(\.adsbox\.stream-display-ad__wrapper\)/);

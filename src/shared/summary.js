@@ -2,7 +2,7 @@ import { getHostname, getRegistrableDomain, isMediaOrManifestRequest } from './c
 import { formatDuration, mergeChildTargetEvents, truncateString } from './util.js';
 import { analyzePrivacyAndTracking } from './privacy-intel.js';
 import { buildKillTree } from './kill-tree.js';
-import { isValidCosmeticSelector } from './filter-gen.js';
+import { isActionableCosmeticCandidate } from './filter-gen.js';
 
 function mdCell(val) {
   return String(val ?? '')
@@ -522,13 +522,7 @@ export function generateSummaryMarkdown({
   const cosmeticSelectors = Array.from(
     new Set(
       overlayCandidates
-        .filter(
-          (c) =>
-            isValidCosmeticSelector(c.selector) &&
-            (c.reasons?.includes('large_viewport_overlay') ||
-              c.reasons?.includes('fixed_high_z') ||
-              c.reasons?.includes('ad_overlay_keyword')),
-        )
+        .filter((c) => isActionableCosmeticCandidate(c))
         .map((c) => c.selector),
     ),
   ).slice(0, 10);

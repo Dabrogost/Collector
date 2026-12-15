@@ -8,13 +8,13 @@ function isBlockedByClient(req) {
   return Boolean(req?.failed) && /ERR_BLOCKED_BY_CLIENT/i.test(String(req?.errorText || ''));
 }
 
-function stripHash(url) {
-  return String(url || '').split('#')[0];
+function normalizeScriptUrl(url) {
+  return String(url || '').split('#')[0].split('?')[0];
 }
 
 function pickRealInitiatorUrl(req) {
   const stackUrl = extractCallerScriptFromStack(req?.initiator?.stack);
-  if (stackUrl && /^https?:\/\//i.test(stackUrl)) return stripHash(stackUrl);
+  if (stackUrl && /^https?:\/\//i.test(stackUrl)) return normalizeScriptUrl(stackUrl);
   const direct = String(req?.initiator?.url || '');
   if (
     direct &&
@@ -22,7 +22,7 @@ function pickRealInitiatorUrl(req) {
     !direct.startsWith('chrome-extension://') &&
     !direct.startsWith('__devtools_re_collector_internal__')
   ) {
-    return stripHash(direct);
+    return normalizeScriptUrl(direct);
   }
   return '';
 }
@@ -45,7 +45,7 @@ export function buildKillTree({
 } = {}) {
   const pageHost = (session?.hostname || '').toLowerCase();
   const pageReg = getRegistrableDomain(pageHost) || pageHost;
-  const pageDocBase = stripHash(session?.url || '');
+  const pageDocBase = normalizeScriptUrl(session?.url || '');
   const pageOriginUrls = new Set(
     pageHost
       ? [
@@ -57,14 +57,14 @@ export function buildKillTree({
       : [],
   );
   const isPageDocumentUrl = (u) => {
-    const clean = stripHash(u).toLowerCase();
-    return Boolean(u) && (stripHash(u) === pageDocBase || pageOriginUrls.has(clean));
+    const clean = normalizeScriptUrl(u).toLowerCase();
+    return Boolean(u) && (normalizeScriptUrl(u) === pageDocBase || pageOriginUrls.has(clean));
   };
 
   const scriptObfByUrl = new Map();
   for (const sc of scripts) {
     if (!sc?.url) continue;
-    const key = stripHash(sc.url);
+    const key = normalizeScriptUrl(sc.url);
     const prev = scriptObfByUrl.get(key) || 0;
     if ((sc.obfuscationScore || 0) > prev) {
       scriptObfByUrl.set(key, sc.obfuscationScore || 0);
@@ -75,7 +75,7 @@ export function buildKillTree({
   const targetUrlBySession = new Map();
   for (const t of targetEvents) {
     if (t.childSessionId && t.url) {
-      targetUrlBySession.set(t.childSessionId, stripHash(t.url));
+      targetUrlBySession.set(t.childSessionId, normalizeScriptUrl(t.url));
     }
   }
 
@@ -86,8 +86,8 @@ export function buildKillTree({
   const loaderByTargetSession = new Map();
   for (const req of activeReqs) {
     if (req.resourceType !== 'Document') continue;
-    const docUrl = stripHash(req.url);
-    if (!docUrl || docUrl === pageDocBase) continue;
+    const docUrl = normalizeScriptUrl(req.url);
+    if (!docUrl || isPageDocumentUrl(docUrl)) continue;
     const caller = pickRealInitiatorUrl(req);
     if (caller && !isPageDocumentUrl(caller) && caller !== docUrl && !iframeLoaderByUrl.has(docUrl)) {
       iframeLoaderByUrl.set(docUrl, caller);
@@ -115,7 +115,7 @@ export function buildKillTree({
   };
 
   for (const req of activeReqs) {
-    const reqUrl = stripHash(req.url);
+    const reqUrl = normalizeScriptUrl(req.url);
     let caller = pickRealInitiatorUrl(req);
     if (req.targetSessionId) {
       const parentLoader = loaderByTargetSession.get(req.targetSessionId);
@@ -149,15 +149,24 @@ export function buildKillTree({
   // Index privacy intel metrics by caller script URL
   const fpCountByScript = new Map();
   for (const c of privacyIntel?.fingerprinting?.callers || []) {
-    if (c?.script) fpCountByScript.set(stripHash(c.script), (fpCountByScript.get(stripHash(c.script)) || 0) + (c.count || 0));
+    if (c?.script) {
+      const k = normalizeScriptUrl(c.script);
+      fpCountByScript.set(k, (fpCountByScript.get(k) || 0) + (c.count || 0));
+    }
   }
   const cookieWritesByScript = new Map();
   for (const w of privacyIntel?.writeAttribution?.cookieWrites || []) {
-    if (w?.callerScript) cookieWritesByScript.set(stripHash(w.callerScript), (cookieWritesByScript.get(stripHash(w.callerScript)) || 0) + (w.count || 0));
+    if (w?.callerScript) {
+      const k = normalizeScriptUrl(w.callerScript);
+      cookieWritesByScript.set(k, (cookieWritesByScript.get(k) || 0) + (w.count || 0));
+    }
   }
   const storageWritesByScript = new Map();
   for (const w of privacyIntel?.writeAttribution?.storageWrites || []) {
-    if (w?.callerScript) storageWritesByScript.set(stripHash(w.callerScript), (storageWritesByScript.get(stripHash(w.callerScript)) || 0) + (w.count || 0));
+    if (w?.callerScript) {
+      const k = normalizeScriptUrl(w.callerScript);
+      storageWritesByScript.set(k, (storageWritesByScript.get(k) || 0) + (w.count || 0));
+    }
   }
 
   // Determine root loaders (scripts with direct requests that aren't themselves spawned by another script)

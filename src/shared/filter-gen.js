@@ -31,10 +31,11 @@ const ANTI_ADBLOCK_SCRIPTLETS = {
   adBlockDetected: (dom) => `${dom}##+js(set, adBlockDetected, false)`,
 };
 
-const GENERIC_WRAPPER_RE = /(?:video-player__default-player|celebration__overlay)/i;
+const GENERIC_WRAPPER_RE = /(?:video-player__default-player|celebration__overlay|chat-line__message--emote)/i;
 const REAL_AD_OVERLAY_INDICATOR_RE =
   /(?:stream-display-ad|squeezeback|paywall|modal|consent|adunit|ad-slot|ad_slot)/i;
 const EXT_COSMETIC_NOISE_RE = /(?:^|[#.\s>])(?:seventv|grammarly|lastpass|1password|bitwarden)/i;
+const INLINE_TINY_TAGS = new Set(['button', 'img', 'span', 'a']);
 
 export function isValidCosmeticSelector(sel) {
   if (!sel || typeof sel !== 'string') return false;
@@ -42,6 +43,29 @@ export function isValidCosmeticSelector(sel) {
   if (EXT_COSMETIC_NOISE_RE.test(sel)) return false;
   if (GENERIC_WRAPPER_RE.test(sel) && !REAL_AD_OVERLAY_INDICATOR_RE.test(sel)) {
     return false;
+  }
+  return true;
+}
+
+export function isActionableCosmeticCandidate(candidate) {
+  if (!candidate || !isValidCosmeticSelector(candidate.selector)) return false;
+  const reasons = Array.isArray(candidate.reasons) ? candidate.reasons : [];
+  const hasOverlayReason =
+    reasons.includes('large_viewport_overlay') ||
+    reasons.includes('fixed_high_z') ||
+    reasons.includes('ad_overlay_keyword');
+  if (!hasOverlayReason) return false;
+
+  const isKeywordOnly =
+    reasons.includes('ad_overlay_keyword') &&
+    !reasons.includes('large_viewport_overlay') &&
+    !reasons.includes('fixed_high_z');
+  if (isKeywordOnly) {
+    const tag = String(candidate.tag || '').toLowerCase();
+    const ratio = candidate.rect?.viewportCoverageRatio ?? 0;
+    if (INLINE_TINY_TAGS.has(tag) && ratio < 0.01) {
+      return false;
+    }
   }
   return true;
 }
@@ -269,13 +293,7 @@ export function generateSuggestedFilters({
   const cosmeticSelectors = Array.from(
     new Set(
       candidates
-        .filter(
-          (c) =>
-            isValidCosmeticSelector(c.selector) &&
-            (c.reasons?.includes('large_viewport_overlay') ||
-              c.reasons?.includes('fixed_high_z') ||
-              c.reasons?.includes('ad_overlay_keyword')),
-        )
+        .filter((c) => isActionableCosmeticCandidate(c))
         .map((c) => c.selector),
     ),
   ).slice(0, 10);
