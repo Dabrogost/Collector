@@ -130,7 +130,32 @@ const MAJOR_BENIGN_REG_DOMAINS = new Set([
   'apple.com',
   'mozilla.org',
   'w3.org',
+  'ttvnw.net',
+  'live-video.net',
+  'jtvnw.net',
 ]);
+
+function isBenignDomain(host, regDomain) {
+  if (MAJOR_BENIGN_REG_DOMAINS.has(regDomain)) return true;
+  const parts = String(host || '').split('.').filter(Boolean);
+  if (parts.length >= 2 && MAJOR_BENIGN_REG_DOMAINS.has(parts.slice(-2).join('.'))) {
+    return true;
+  }
+  return false;
+}
+
+const KNOWN_AD_VERIFICATION_DOMAIN_RE =
+  /(?:^|\.)(?:amazon-adsystem\.com|doubleclick\.net|googlesyndication\.com|imrworldwide\.com|scorecardresearch\.com|flashtalking\.com|innovid\.com|2mdn\.net|tq-tungsten\.com|iasds01\.com|adsafeprotected\.com)$/i;
+
+const AD_PROXY_PATH_RE =
+  /(?:^\/r\/(?:ts|c|s)\/|\/(?:tq-forensics|tq-devices|adforensics|omsdk|ias\/|x\/px\/|ptracking|pagead|ad_status|ad-events|adsystem))/i;
+
+const HLS_DATERANGE_AD_RE =
+  /(?:twitch-stitched-ad|stitched-ad|twitch-maf-ad|twitch-ad|twitch-trigger|X-TTV-MAF-AD|X-TV-TWITCH-AD|SCTE35-OUT|SCTE35-IN|amazon-ad|ad-pod)/i;
+const HLS_STITCHED_AD_RE = /(?:twitch-stitched-ad|stitched-ad|SCTE35-OUT|EXT-X-CUE-OUT|ad-pod)/i;
+const HLS_MAF_AD_RE = /(?:twitch-maf-ad|X-TTV-MAF-AD)/i;
+const DASH_AD_MARKER_RE = /(?:<EventStream\b|urn:scte:scte35|splice_insert)/i;
+const utf8Decoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8', { fatal: false }) : null;
 
 const EPHEMERAL_TLDS = new Set([
   'xyz',
@@ -611,8 +636,17 @@ function buildCnameAndInfraReport(session, requests) {
   return { suspects };
 }
 
+function normalizeHopForKey(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    return `${u.hostname.toLowerCase()}${u.pathname}`;
+  } catch {
+    return String(rawUrl || '').split('?')[0];
+  }
+}
+
 function buildRedirectChainsReport(requests) {
-  const chains = [];
+  const dedup = new Map();
   for (const req of requests) {
     if (req?.redirected) continue;
     if (!Array.isArray(req?.redirectChain) || req.redirectChain.length === 0) continue;
@@ -623,9 +657,16 @@ function buildRedirectChainsReport(requests) {
     const hosts = new Set(
       fullChain.map((h) => getRegistrableDomain(getHostname(h.url))).filter(Boolean),
     );
-    chains.push({
+    const key = `${fullChain.map((h) => `${normalizeHopForKey(h.url)}|${h.status ?? ''}`).join('>')}|${req.status ?? ''}|${req.errorText || ''}`;
+    const existing = dedup.get(key);
+    if (existing) {
+      existing.count += 1;
+      continue;
+    }
+    dedup.set(key, {
       hops: fullChain.length,
       crossDomain: hosts.size > 1,
+      count: 1,
       finalUrl: truncateString(req.url || '', 240),
       finalStatus: req.status ?? null,
       failed: Boolean(req.failed),
@@ -638,14 +679,287 @@ function buildRedirectChainsReport(requests) {
     });
   }
 
+  const chains = Array.from(dedup.values());
   chains.sort((a, b) => {
     if (Number(b.crossDomain) !== Number(a.crossDomain)) {
       return Number(b.crossDomain) - Number(a.crossDomain);
     }
-    return b.hops - a.hops;
+    if (b.hops !== a.hops) return b.hops - a.hops;
+    return b.count - a.count;
   });
 
   return chains.slice(0, 100);
+}
+
+function normalizeAdProxyPrefix(pathname) {
+  const path = String(pathname || '/');
+  if (/^\/r\/c\/[^/]+\/x\/px(?:\/|$)/i.test(path)) return '/r/c/*/x/px/';
+  if (/^\/r\/ts(?:\/|$)/i.test(path)) return '/r/ts/';
+  if (/^\/r\/s\/j\/rfw(?:\/|$)/i.test(path)) return '/r/s/j/rfw/';
+
+  const segments = path.split('/').filter(Boolean);
+  if (segments.length === 0) return '/';
+  const kept = [];
+  for (let i = 0; i < segments.length && kept.length < 3; i += 1) {
+    const seg = segments[i];
+    const isDynamic =
+      /^-?\d+$/.test(seg) ||
+      seg.length >= 24 ||
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg);
+    if (isDynamic) break;
+    kept.push(seg);
+  }
+  if (kept.length === 0) return `/${segments[0]}/`;
+  const hasMore = kept.length < segments.length;
+  const last = kept[kept.length - 1];
+  const looksLikeFile = /\.[a-z0-9]{1,5}$/i.test(last);
+  if (!hasMore && looksLikeFile) {
+    return kept.length >= 3 ? `/${kept.slice(0, -1).join('/')}/` : `/${kept.join('/')}`;
+  }
+  return `/${kept.join('/')}/`;
+}
+
+function buildFirstPartyAdProxiesReport(session, requests) {
+  const pageHost = (session?.hostname || '').toLowerCase();
+  const pageReg = getRegistrableDomain(pageHost) || pageHost;
+  const groups = new Map();
+
+  const recordProxy = (url, reason, redirectTarget = '') => {
+    const host = getHostname(url);
+    if (!host) return;
+    let pathname = '/';
+    try {
+      pathname = new URL(url).pathname || '/';
+    } catch {
+      return;
+    }
+    const prefix = normalizeAdProxyPrefix(pathname);
+    const key = `${host}\0${prefix}`;
+    let entry = groups.get(key);
+    if (!entry) {
+      entry = {
+        host,
+        prefix,
+        count: 0,
+        reasons: new Set(),
+        redirectTargets: new Set(),
+        sampleUrl: truncateString(url, 180),
+      };
+      groups.set(key, entry);
+    }
+    entry.count += 1;
+    entry.reasons.add(reason);
+    if (redirectTarget) entry.redirectTargets.add(redirectTarget);
+  };
+
+  for (const req of requests) {
+    if (req?.redirected || !/^https?:\/\//i.test(req?.url || '')) continue;
+    const finalHost = getHostname(req.url);
+    if (!finalHost) continue;
+    const finalReg = getRegistrableDomain(finalHost) || finalHost;
+
+    let handledViaRedirect = false;
+    if (Array.isArray(req.redirectChain) && req.redirectChain.length > 0 && pageReg && finalReg !== pageReg) {
+      const isAd3pTarget =
+        (req.tags || []).includes('ad/tracker-keyword') ||
+        KNOWN_AD_VERIFICATION_DOMAIN_RE.test(finalHost);
+      if (isAd3pTarget) {
+        for (const hop of req.redirectChain) {
+          const hopHost = getHostname(hop?.url);
+          if (!hopHost || getRegistrableDomain(hopHost) !== pageReg) continue;
+          try {
+            const hp = new URL(hop.url).pathname || '/';
+            if (hp === '/') continue;
+            recordProxy(hop.url, 'redirect_to_3p_ad', finalHost);
+            if (AD_PROXY_PATH_RE.test(hp)) {
+              recordProxy(hop.url, 'ad_proxy_path', finalHost);
+            }
+            handledViaRedirect = true;
+            // Adjust count back if both reasons hit the same single request
+            if (AD_PROXY_PATH_RE.test(hp)) {
+              const gKey = `${hopHost}\0${normalizeAdProxyPrefix(hp)}`;
+              const g = groups.get(gKey);
+              if (g && g.count > 1) g.count -= 1;
+            }
+            break;
+          } catch {}
+        }
+      }
+    }
+
+    if (handledViaRedirect || req.isThirdParty) continue;
+    try {
+      const pathname = new URL(req.url).pathname || '/';
+      if (req.resourceType === 'Document' && pathname === '/') continue;
+      if (AD_PROXY_PATH_RE.test(pathname)) {
+        recordProxy(req.url, 'ad_proxy_path');
+      }
+    } catch {}
+  }
+
+  return Array.from(groups.values())
+    .map((g) => ({
+      host: g.host,
+      prefix: g.prefix,
+      count: g.count,
+      reasons: Array.from(g.reasons),
+      redirectTargets: Array.from(g.redirectTargets).slice(0, 10),
+      sampleUrl: g.sampleUrl,
+    }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 40);
+}
+
+function getBodyContent(bodiesByHash, hash) {
+  if (!bodiesByHash || !hash) return null;
+  if (typeof bodiesByHash.get === 'function') return bodiesByHash.get(hash) || null;
+  return bodiesByHash[hash] || null;
+}
+
+function decodeBodyText(body) {
+  if (!body || body.content === undefined || body.content === null) return '';
+  if (typeof body.content === 'string') return body.content;
+  if (body.content instanceof Uint8Array || ArrayBuffer.isView(body.content)) {
+    const bytes = body.content instanceof Uint8Array
+      ? body.content
+      : new Uint8Array(body.content.buffer, body.content.byteOffset, body.content.byteLength);
+    if (utf8Decoder) return utf8Decoder.decode(bytes);
+    if (typeof Buffer !== 'undefined') return Buffer.from(bytes).toString('utf8');
+  }
+  return '';
+}
+
+function isManifestRequest(req) {
+  if (!req?.url) return false;
+  if ((req.tags || []).includes('manifest')) return true;
+  const mime = String(req.mimeType || '').toLowerCase();
+  if (mime.includes('mpegurl') || mime.includes('dash+xml')) return true;
+  try {
+    const p = new URL(req.url).pathname.toLowerCase();
+    return p.endsWith('.m3u8') || p.endsWith('.mpd');
+  } catch {
+    return false;
+  }
+}
+
+function parseManifestMarkers(text) {
+  const parsed = [];
+  if (!text) return parsed;
+  const lines = text.split(/\r?\n/);
+  let hasAdContext = false;
+  const discLines = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('#EXT-X-DATERANGE:')) {
+      if (!HLS_DATERANGE_AD_RE.test(line)) continue;
+      const clsMatch = line.match(/CLASS="([^"]+)"/i);
+      const className = clsMatch ? clsMatch[1] : 'EXT-X-DATERANGE';
+      let kind = 'trigger_or_cue';
+      if (HLS_STITCHED_AD_RE.test(line)) {
+        kind = 'stitched_video_ad';
+        hasAdContext = true;
+      } else if (HLS_MAF_AD_RE.test(line)) {
+        kind = 'maf_display_ad';
+        hasAdContext = true;
+      }
+      parsed.push({ kind, className, sampleLine: truncateString(line, 200) });
+    } else if (/^#EXT-X-CUE-OUT\b/i.test(line)) {
+      hasAdContext = true;
+      parsed.push({ kind: 'stitched_video_ad', className: 'EXT-X-CUE-OUT', sampleLine: truncateString(line, 200) });
+    } else if (/^#EXT-X-DISCONTINUITY\b/i.test(line)) {
+      discLines.push(line);
+    } else if (DASH_AD_MARKER_RE.test(line)) {
+      hasAdContext = true;
+      parsed.push({ kind: 'stitched_video_ad', className: 'DASH-EventStream', sampleLine: truncateString(line, 200) });
+    }
+  }
+
+  if (hasAdContext && discLines.length > 0) {
+    for (const dl of discLines) {
+      parsed.push({ kind: 'stitched_video_ad', className: 'EXT-X-DISCONTINUITY', sampleLine: truncateString(dl, 200) });
+    }
+  }
+  return parsed;
+}
+
+function buildSsaiManifestReport(requests, bodiesByHash) {
+  const empty = {
+    totalManifestsScanned: 0,
+    manifestsWithAdMarkers: 0,
+    stitchedAdCount: 0,
+    mafDisplayAdCount: 0,
+    cueTriggerCount: 0,
+    markers: [],
+  };
+  if (!bodiesByHash) return empty;
+
+  const parsedByHash = new Map();
+  const markerGroups = new Map();
+  let totalManifestsScanned = 0;
+  let manifestsWithAdMarkers = 0;
+  let stitchedAdCount = 0;
+  let mafDisplayAdCount = 0;
+  let cueTriggerCount = 0;
+
+  for (const req of requests) {
+    if (!req?.bodyHash || !isManifestRequest(req)) continue;
+    let bodyMarkers = parsedByHash.get(req.bodyHash);
+    if (bodyMarkers === undefined) {
+      const body = getBodyContent(bodiesByHash, req.bodyHash);
+      const text = decodeBodyText(body);
+      bodyMarkers = text ? parseManifestMarkers(text) : null;
+      parsedByHash.set(req.bodyHash, bodyMarkers);
+    }
+    if (bodyMarkers === null) continue;
+
+    totalManifestsScanned += 1;
+    if (bodyMarkers.length === 0) continue;
+
+    const manifestHost = getHostname(req.url) || 'unknown';
+    let countedManifest = false;
+    for (const m of bodyMarkers) {
+      if (m.kind === 'stitched_video_ad') {
+        stitchedAdCount += 1;
+        if (!countedManifest) {
+          manifestsWithAdMarkers += 1;
+          countedManifest = true;
+        }
+      } else if (m.kind === 'maf_display_ad') {
+        mafDisplayAdCount += 1;
+        if (!countedManifest) {
+          manifestsWithAdMarkers += 1;
+          countedManifest = true;
+        }
+      } else {
+        cueTriggerCount += 1;
+      }
+
+      const key = `${m.kind}\0${m.className}\0${manifestHost}`;
+      const existing = markerGroups.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else if (markerGroups.size < 100) {
+        markerGroups.set(key, {
+          kind: m.kind,
+          className: m.className,
+          manifestHost,
+          count: 1,
+          sampleLine: m.sampleLine,
+        });
+      }
+    }
+  }
+
+  return {
+    totalManifestsScanned,
+    manifestsWithAdMarkers,
+    stitchedAdCount,
+    mafDisplayAdCount,
+    cueTriggerCount,
+    markers: Array.from(markerGroups.values()).sort((a, b) => b.count - a.count),
+  };
 }
 
 function buildSetCookieAuditReport(requests) {
@@ -910,7 +1224,7 @@ function buildDgaDomainsReport(session, requests, scripts, events, idExfiltratio
     const host = getHostname(req.url);
     if (!host) continue;
     const regDomain = getRegistrableDomain(host) || host;
-    if (regDomain === pageReg || MAJOR_BENIGN_REG_DOMAINS.has(regDomain)) continue;
+    if (regDomain === pageReg || isBenignDomain(host, regDomain)) continue;
 
     let entry = hostStats.get(host);
     if (!entry) {
@@ -955,7 +1269,10 @@ function buildDgaDomainsReport(session, requests, scripts, events, idExfiltratio
     }
 
     const initUrl = extractCallerScriptFromStack(req.initiator?.stack) || req.initiator?.url || '';
-    if ((initUrl && obfuscatedScriptUrls.has(initUrl)) || req.initiator?.type === 'script' && !initUrl) {
+    if (
+      (initUrl && obfuscatedScriptUrls.has(initUrl)) ||
+      (req.initiator?.type === 'script' && !initUrl && Array.isArray(req.initiator?.stack) && req.initiator.stack.length > 0)
+    ) {
       entry.obfInitiator = true;
     }
   }
@@ -1039,8 +1356,8 @@ function buildDgaDomainsReport(session, requests, scripts, events, idExfiltratio
 }
 
 /**
- * Compute comprehensive fingerprinting, tracking, CNAME cloaking, DGA/rotating domain, unpacking, exfiltration, and audit intelligence.
- * @param {{ session?: object, requests?: object[], scripts?: object[], events?: object[], latestSnapshot?: object | null }} params
+ * Compute comprehensive fingerprinting, tracking, CNAME cloaking, DGA/rotating domain, unpacking, exfiltration, SSAI, and audit intelligence.
+ * @param {{ session?: object, requests?: object[], scripts?: object[], events?: object[], latestSnapshot?: object | null, bodiesByHash?: Map<string, object> | Record<string, object> | null }} params
  */
 export function analyzePrivacyAndTracking({
   session = null,
@@ -1048,6 +1365,7 @@ export function analyzePrivacyAndTracking({
   scripts = [],
   events = [],
   latestSnapshot = null,
+  bodiesByHash = null,
 } = {}) {
   const trackingElements = latestSnapshot?.overlays?.trackingElements || {};
   const idExfiltration = buildIdExfiltrationReport(requests, latestSnapshot);
@@ -1064,6 +1382,8 @@ export function analyzePrivacyAndTracking({
     audits: buildAuditsReport(events),
     unpackedPayloads: buildUnpackedPayloadsReport(events),
     dgaDomains: buildDgaDomainsReport(session, requests, scripts, events, idExfiltration),
+    firstPartyAdProxies: buildFirstPartyAdProxiesReport(session, requests),
+    ssaiManifests: buildSsaiManifestReport(requests, bodiesByHash),
     domTracking: {
       pixels: Array.isArray(trackingElements.pixels) ? trackingElements.pixels : [],
       hiddenIframes: Array.isArray(trackingElements.hiddenIframes) ? trackingElements.hiddenIframes : [],

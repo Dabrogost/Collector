@@ -367,4 +367,135 @@ describe('privacy-intel.js', () => {
     assert.equal(report.unpackedPayloads[0].hookType, 'unpack_atob');
     assert.equal(report.unpackedPayloads[1].hookType, 'worker_spawn');
   });
+
+  it('excludes CloudFront/Twitch CDNs and empty-stack worker fetches from DGA, deduplicates bounce chains, and detects 1P ad proxies and SSAI/MAF manifests', () => {
+    const m3u8MafHash = '1111aaaa2222bbbb3333cccc4444dddd1111aaaa2222bbbb3333cccc4444dddd';
+    const m3u8StitchedHash = '9999aaaa8888bbbb7777cccc6666dddd9999aaaa8888bbbb7777cccc6666dddd';
+    const bodiesByHash = new Map([
+      [
+        m3u8MafHash,
+        {
+          hash: m3u8MafHash,
+          ext: 'm3u8',
+          content: [
+            '#EXTM3U',
+            '#EXT-X-DATERANGE:ID="trigger-1",CLASS="twitch-trigger",START-DATE="2026-12-15T06:52:00Z"',
+            '#EXT-X-DATERANGE:ID="maf-ad-1",CLASS="twitch-maf-ad",START-DATE="2026-12-15T06:52:57Z",X-TTV-MAF-AD-PRIMARY-POD="6"',
+          ].join('\n'),
+        },
+      ],
+      [
+        m3u8StitchedHash,
+        {
+          hash: m3u8StitchedHash,
+          ext: 'm3u8',
+          content: [
+            '#EXTM3U',
+            '#EXT-X-DATERANGE:ID="stitched-1",CLASS="twitch-stitched-ad",SCTE35-OUT=0xFC',
+            '#EXT-X-DISCONTINUITY',
+          ].join('\n'),
+        },
+      ],
+    ]);
+
+    const report = analyzePrivacyAndTracking({
+      session: { hostname: 'www.twitch.tv', url: 'https://www.twitch.tv/streamer' },
+      requests: [
+        // Benign CloudFront distribution & Twitch HLS edge host with empty worker stack
+        {
+          url: 'https://d2nvs31859zcd8.cloudfront.net/storyboards/strip-0.jpg',
+          isThirdParty: true,
+          status: 200,
+          initiator: { type: 'script', url: '', stack: [] },
+        },
+        {
+          url: 'https://ed42b80a927c.j.cloudfront.hls.ttvnw.net/connect',
+          isThirdParty: true,
+          status: 204,
+          initiator: { type: 'script', url: '', stack: [] },
+        },
+        // Repeated identical 3-hop Nielsen bounce chains (2x)
+        {
+          url: 'https://c7927c2c739b4190.darnuid.imrworldwide.com/?cb=1',
+          isThirdParty: true,
+          status: 200,
+          redirectChain: [
+            { url: 'https://secure-sts-prod.imrworldwide.com/cgi-bin/gn?a=1', status: 302 },
+            { url: 'https://6dab85cb5d390d0166c1b0bacf888a3e.redinuid.imrworldwide.com/s2s?b=1', status: 302 },
+          ],
+        },
+        {
+          url: 'https://c7927c2c739b4190.darnuid.imrworldwide.com/?cb=2',
+          isThirdParty: true,
+          status: 200,
+          redirectChain: [
+            { url: 'https://secure-sts-prod.imrworldwide.com/cgi-bin/gn?a=2', status: 302 },
+            { url: 'https://6dab85cb5d390d0166c1b0bacf888a3e.redinuid.imrworldwide.com/s2s?b=2', status: 302 },
+          ],
+        },
+        // 1P reverse-proxied ad-forensics script
+        {
+          url: 'https://www.twitch.tv/r/ts/rs/tq-forensics/adforensics_basicv3.js',
+          isThirdParty: false,
+          resourceType: 'Script',
+          status: 200,
+        },
+        // 1P -> 3P IAS redirect bounce
+        {
+          url: 'https://vfw.amazon-adsystem.com/ias/s/skeleton.js',
+          isThirdParty: true,
+          resourceType: 'Script',
+          status: 200,
+          tags: ['script', 'ad/tracker-keyword'],
+          redirectChain: [
+            { url: 'https://www.twitch.tv/r/s/j/rfw/amazon/3072205/96333300/ias/s/skeleton.js', status: 302 },
+          ],
+        },
+        // Manifest requests referencing HLS bodies
+        {
+          url: 'https://use22.playlist.ttvnw.net/v1/playlist/abc.m3u8',
+          isThirdParty: true,
+          resourceType: 'Fetch',
+          mimeType: 'application/vnd.apple.mpegurl',
+          tags: ['xhr/fetch', 'manifest'],
+          bodyHash: m3u8MafHash,
+        },
+        {
+          url: 'https://use22.playlist.ttvnw.net/v1/playlist/def.m3u8',
+          isThirdParty: true,
+          resourceType: 'Fetch',
+          mimeType: 'application/vnd.apple.mpegurl',
+          tags: ['xhr/fetch', 'manifest'],
+          bodyHash: m3u8StitchedHash,
+        },
+      ],
+      bodiesByHash,
+    });
+
+    const dgaHosts = report.dgaDomains.map((d) => d.host);
+    assert.ok(!dgaHosts.includes('d2nvs31859zcd8.cloudfront.net'));
+    assert.ok(!dgaHosts.includes('ed42b80a927c.j.cloudfront.hls.ttvnw.net'));
+
+    assert.equal(report.redirectChains.length, 2);
+    const nielsenChain = report.redirectChains.find((c) => c.hops === 3);
+    assert.ok(nielsenChain);
+    assert.equal(nielsenChain.count, 2);
+
+    assert.ok(report.firstPartyAdProxies.some((p) => p.host === 'www.twitch.tv' && p.prefix === '/r/ts/'));
+    assert.ok(
+      report.firstPartyAdProxies.some(
+        (p) =>
+          p.host === 'www.twitch.tv' &&
+          p.prefix === '/r/s/j/rfw/' &&
+          p.reasons.includes('redirect_to_3p_ad') &&
+          p.redirectTargets.includes('vfw.amazon-adsystem.com'),
+      ),
+    );
+
+    assert.equal(report.ssaiManifests.totalManifestsScanned, 2);
+    assert.equal(report.ssaiManifests.manifestsWithAdMarkers, 2);
+    assert.equal(report.ssaiManifests.mafDisplayAdCount, 1);
+    assert.equal(report.ssaiManifests.cueTriggerCount, 1);
+    assert.ok(report.ssaiManifests.stitchedAdCount >= 2);
+  });
 });

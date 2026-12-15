@@ -18,6 +18,7 @@
   const BAIT_HIDDEN_STYLE_RE =
     /display\s*:\s*none|visibility\s*:\s*hidden|width\s*:\s*1px|height\s*:\s*1px|left\s*:\s*-\d+|top\s*:\s*-\d+/i;
   const PIXEL_URL_RE = /(?:pixel|beacon|track|collect|impression|adview|sync|px\.gif|1x1)/i;
+  const NON_BEACON_ASSET_RE = /\/(?:emoticons?|emotes?|badges?|avatars?|thumbnails?|previews?|storyboards?|sprites?)\//i;
   const UNPACK_SIGNAL_RE =
     /(?:https?:\/\/|function\s*\(|=>|\beval\b|\bwindow\b|\bdocument\b|adshield|prebid|taboola|doubleclick|criteo|pbjs|bidder|\{"[a-zA-Z0-9_-]+":)/i;
   const DOM_INJECT_TAG_RE = /<(?:script|iframe)\b/i;
@@ -685,7 +686,7 @@
         set(val) {
           try {
             const url = String(val ?? '');
-            if (/^https?:\/\//i.test(url) && (!this.isConnected || PIXEL_URL_RE.test(url))) {
+            if (/^https?:\/\//i.test(url) && (PIXEL_URL_RE.test(url) || (!this.isConnected && !NON_BEACON_ASSET_RE.test(url)))) {
               const stack = captureCallerStack(2);
               if (!isInternalCall(stack)) {
                 const sig = url.split('?')[0].slice(0, 140);

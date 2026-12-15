@@ -60,7 +60,14 @@ export function buildBundleFiles({
   const hasScreenshot = Boolean(
     latestSnapshot?.screenshotHash && bodiesByHash.get(latestSnapshot.screenshotHash),
   );
-  const privacyIntel = analyzePrivacyAndTracking({ session, requests, scripts, events, latestSnapshot });
+  const privacyIntel = analyzePrivacyAndTracking({
+    session,
+    requests,
+    scripts,
+    events,
+    latestSnapshot,
+    bodiesByHash,
+  });
   const killTree = buildKillTree({ session, requests, scripts, events, privacyIntel });
   const suggestedRules = generateSuggestedFilters({
     session,
@@ -104,6 +111,10 @@ export function buildBundleFiles({
       iframeFingerprintEvents: privacyIntel.fingerprinting?.iframeCalls ?? 0,
       cnameSuspects: privacyIntel.cnameAndInfra?.suspects?.length ?? 0,
       dgaDomains: privacyIntel.dgaDomains?.length ?? 0,
+      firstPartyAdProxies: privacyIntel.firstPartyAdProxies?.length ?? 0,
+      ssaiAdMarkers:
+        (privacyIntel.ssaiManifests?.stitchedAdCount ?? 0) +
+        (privacyIntel.ssaiManifests?.mafDisplayAdCount ?? 0),
       unpackedPayloads: privacyIntel.unpackedPayloads?.length ?? 0,
       killTreeRoots: killTree.roots?.length ?? 0,
       idExfiltrations: privacyIntel.idExfiltration?.length ?? 0,

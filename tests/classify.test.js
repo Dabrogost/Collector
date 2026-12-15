@@ -167,6 +167,32 @@ describe('classify.js', () => {
       isThirdParty: false,
     });
     assert.ok(!firstPartyDocAdSlug.includes('ad/tracker-keyword'));
+
+    // HLS /v1/segment/<long-base64-containing-ad>.ts must NOT trigger bare "segment" or substring "-ad-" false positive
+    const hlsSegmentTags = classifyRequestTags({
+      url: 'https://ed42b80a927c.j.cloudfront.hls.ttvnw.net/v1/segment/CpkB6QXc0f7ZZKq0nhUnAy2z-z4K7BXBoyLxeqqMOwhe_ad_NfQkwoay5blVNoGvoVchZVpohVn-b95AU_KmvwUKxLCkA.ts',
+      mimeType: 'video/mp2t',
+      resourceType: 'Fetch',
+      isThirdParty: true,
+    });
+    assert.ok(!hlsSegmentTags.includes('ad/tracker-keyword'));
+
+    // Real Segment.io analytics must still match
+    const segmentCdnTags = classifyRequestTags({
+      url: 'https://cdn.segment.com/analytics.js/v1/abc/analytics.min.js',
+      mimeType: 'application/javascript',
+      resourceType: 'Script',
+      isThirdParty: true,
+    });
+    assert.ok(segmentCdnTags.includes('ad/tracker-keyword'));
+
+    const segmentIoTags = classifyRequestTags({
+      url: 'https://api.segment.io/v1/t',
+      mimeType: 'application/json',
+      resourceType: 'Fetch',
+      isThirdParty: true,
+    });
+    assert.ok(segmentIoTags.includes('ad/tracker-keyword'));
   });
 
   it('detects script obfuscation signals and computes bounded score', () => {

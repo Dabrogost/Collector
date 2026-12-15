@@ -134,4 +134,62 @@ describe('injected page expressions & main-hooks.js', () => {
     assert.equal(drained.events[1].data.area, 'localStorage');
     assert.equal(drained.events[1].data.key, '_uid');
   });
+
+  it('ignores disconnected emote/thumbnail image preloads while keeping real tracking pixels in pixel_beacon', async () => {
+    const hookSrc = await fs.readFile(resolve(rootDir, 'src/hooks/main-hooks.js'), 'utf8');
+    function FakeImg() {
+      this.isConnected = false;
+      this.width = 0;
+      this.height = 0;
+    }
+    let innerSrc = '';
+    Object.defineProperty(FakeImg.prototype, 'src', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        return innerSrc;
+      },
+      set(v) {
+        innerSrc = v;
+      },
+    });
+    const FakeError = class extends Error {
+      constructor(...args) {
+        super(...args);
+        this.stack =
+          'Error\n' +
+          '    at captureCallerStack (__devtools_re_collector_internal__/main-hooks.js:72:21)\n' +
+          '    at Object.set (__devtools_re_collector_internal__/main-hooks.js:689:10)\n' +
+          '    at renderEmote (https://assets.example/chat.js:12:4)';
+      }
+    };
+    const sandbox = {
+      Symbol,
+      Map,
+      Set,
+      Object,
+      Array,
+      String,
+      Number,
+      Boolean,
+      Proxy,
+      Reflect,
+      Error: FakeError,
+      JSON,
+      HTMLImageElement: FakeImg,
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(`${hookSrc}\n//# sourceURL=__devtools_re_collector_internal__/main-hooks.js`, sandbox);
+
+    const img1 = new FakeImg();
+    img1.src = 'https://static-cdn.jtvnw.net/emoticons/v2/emotesv2_abc/default/dark/1.0';
+    const img2 = new FakeImg();
+    img2.src = 'https://tracker.example/cgi-bin/pixel?id=1';
+
+    await new Promise((r) => setTimeout(r, 10));
+    const drained = sandbox[Symbol.for('__devtools_re_collector_hooks_v1__')].drain();
+    const pixels = drained.events.filter((e) => e.type === 'pixel_beacon');
+    assert.equal(pixels.length, 1);
+    assert.match(pixels[0].data.url, /tracker\.example\/cgi-bin\/pixel/);
+  });
 });

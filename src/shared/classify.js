@@ -52,7 +52,7 @@ const BLOCKED_BINARY_EXTENSIONS = new Set([
 ]);
 
 const AD_TRACKER_KEYWORD_RE =
-  /(?:^|[./_-])(ad|ads|adserver|adsystem|adservice|adunit|adinteraction|pagead|ptracking|log_event|doubleclick|googlesyndication|googletagmanager|google-analytics|analytics|telemetry|tracker|tracking|pixel|beacon|metrics|prebid|vast|vpaid|ima3|popunder|popup|sponsor|promo|affiliate|fingerprint|fpjs|sentry|datadog|segment|mixpanel|amplitude|criteo|taboola|outbrain|pubmatic|rubicon|openx|appnexus|casalemedia|mgid|exoclick|juicyads|trafficjunky)(?:[./_?-]|$)/i;
+  /(?:^|[./_-])(ad|ads|adserver|adsystem|adservice|adunit|adinteraction|pagead|ptracking|log_event|doubleclick|googlesyndication|googletagmanager|google-analytics|analytics|telemetry|tracker|tracking|pixel|beacon|metrics|prebid|vast|vpaid|ima3|popunder|popup|sponsor|promo|affiliate|fingerprint|fpjs|sentry|datadog|segment\.io|segment\.com|segmentio|segmentapis|mixpanel|amplitude|criteo|taboola|outbrain|pubmatic|rubicon|openx|appnexus|casalemedia|mgid|exoclick|juicyads|trafficjunky)(?:[./_?-]|$)/i;
 
 const MEDIA_API_PATH_RE =
   /(?:videoplayback|youtubei\/v1\/player|timedtext|playlist|manifest|stream|playback|hls|dash|license|widevine|fairplay|playready|mediainfo)/i;
@@ -277,8 +277,11 @@ export function classifyRequestTags({ url = '', mimeType = '', resourceType = ''
     tags.add('media-api');
   }
 
-  if (isHttpUrl && !(resType === 'document' && !thirdParty) && AD_TRACKER_KEYWORD_RE.test(url)) {
-    tags.add('ad/tracker-keyword');
+  if (isHttpUrl && !(resType === 'document' && !thirdParty)) {
+    const keywordTestUrl = String(url).replace(/\/[A-Za-z0-9_-]{64,}(?=[/.?]|$)/g, '/<blob>');
+    if (AD_TRACKER_KEYWORD_RE.test(keywordTestUrl)) {
+      tags.add('ad/tracker-keyword');
+    }
   }
 
   return Array.from(tags);

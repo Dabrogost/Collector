@@ -181,6 +181,7 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
   const INTERNAL_SCAN_SYM = Symbol.for('__devtools_re_collector_internal_scan__');
   const KEYWORD_RE = /(?:^|[^a-z0-9])(ad|ads|adunit|adslot|advert|advertisement|banner|sponsor|overlay|modal|backdrop|popup|popunder|interstitial|paywall|subscribe|cookie-banner|consent|gdpr|blocker)(?:[^a-z0-9]|$)/i;
   const SKIP_TAGS = new Set(['HTML', 'HEAD', 'BODY', 'SCRIPT', 'STYLE', 'LINK', 'META', 'NOSCRIPT', 'BR']);
+  const EXT_NOISE_RE = /^(?:seventv|grammarly|lastpass|1password|bitwarden)/i;
   const MAX_SCAN = 25000;
   const MAX_RAW_MATCHES = 2000;
   const MAX_RETURNED = 500;
@@ -269,6 +270,8 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
           seg += ':nth-of-type(' + sameTagIdx + ')';
         }
       }
+      const candidate = parts.length > 0 ? [seg, ...parts].join(' > ') : seg;
+      if (parts.length > 0 && candidate.length > 300) break;
       parts.unshift(seg);
       if (tag === 'body' || tag === 'html') break;
       cur = cur.parentElement;
@@ -399,6 +402,7 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
     }
 
     const idVal = typeof el.id === 'string' ? el.id : '';
+    if (EXT_NOISE_RE.test(tag) || idVal === 'seventv-root' || EXT_NOISE_RE.test(idVal)) continue;
     const classVal = getClassString(el);
     let dataMatch = false;
     if (el.attributes) {
@@ -421,7 +425,7 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
       tag: tag.toLowerCase(),
       id: trunc(idVal, 200),
       classes: classVal ? classVal.trim().split(/\\s+/).slice(0, 20) : [],
-      selector: trunc(buildSelector(el), 300),
+      selector: buildSelector(el),
       inShadowDom,
       reasons,
       computed: {

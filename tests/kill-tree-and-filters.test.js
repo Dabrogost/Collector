@@ -217,4 +217,93 @@ describe('kill-tree.js & filter-gen.js', () => {
     assert.match(rulesText, /example\.com##\+js\(aopr, __benjiAdShieldBfa\)/);
     assert.equal((rulesText.match(/example\.com###paywall-modal/g) || []).length, 1);
   });
+
+  it('excludes page origin doc URLs, core video players, truncated CSS selectors, and extension noise from suggested rules', () => {
+    const kt = buildKillTree({
+      session: { hostname: 'www.twitch.tv', url: 'https://www.twitch.tv/streamer' },
+      requests: [
+        {
+          url: 'https://www.twitch.tv/',
+          resourceType: 'Script',
+          isThirdParty: false,
+          tags: ['script'],
+          initiator: { url: 'https://www.twitch.tv/', stack: [] },
+        },
+        {
+          url: 'https://api.tracker.net/ping',
+          resourceType: 'Fetch',
+          isThirdParty: true,
+          tags: ['xhr/fetch', 'ad/tracker-keyword'],
+          initiator: { url: 'https://www.twitch.tv/', stack: [] },
+        },
+        {
+          url: 'https://assets.twitch.tv/assets/amazon-ivs-wasmworker.min-abc123.js',
+          resourceType: 'Script',
+          isThirdParty: false,
+          tags: ['script'],
+          initiator: { url: 'https://www.twitch.tv/streamer', stack: [] },
+        },
+        {
+          url: 'https://ed42b80a927c.j.cloudfront.hls.ttvnw.net/v1/segment/blob1.ts',
+          resourceType: 'Fetch',
+          isThirdParty: true,
+          tags: ['xhr/fetch', 'ad/tracker-keyword'],
+          initiator: { stack: [{ url: 'https://assets.twitch.tv/assets/amazon-ivs-wasmworker.min-abc123.js', lineNumber: 1, columnNumber: 1 }] },
+        },
+        {
+          url: 'https://ed42b80a927c.j.cloudfront.hls.ttvnw.net/v1/segment/blob2.ts',
+          resourceType: 'Fetch',
+          isThirdParty: true,
+          tags: ['xhr/fetch', 'ad/tracker-keyword'],
+          initiator: { stack: [{ url: 'https://assets.twitch.tv/assets/amazon-ivs-wasmworker.min-abc123.js', lineNumber: 1, columnNumber: 1 }] },
+        },
+        {
+          url: 'https://ed42b80a927c.j.cloudfront.hls.ttvnw.net/v1/segment/blob3.ts',
+          resourceType: 'Fetch',
+          isThirdParty: true,
+          tags: ['xhr/fetch', 'ad/tracker-keyword'],
+          initiator: { stack: [{ url: 'https://assets.twitch.tv/assets/amazon-ivs-wasmworker.min-abc123.js', lineNumber: 1, columnNumber: 1 }] },
+        },
+      ],
+    });
+
+    assert.ok(!kt.roots.some((r) => r.scriptUrl === 'https://www.twitch.tv/'));
+    const ivsRoot = kt.roots.find((r) => r.scriptUrl.includes('amazon-ivs-wasmworker'));
+    assert.ok(ivsRoot);
+    assert.equal(ivsRoot.safeToBlockHint, 'caution');
+
+    const rules = generateSuggestedFilters({
+      session: { hostname: 'www.twitch.tv', url: 'https://www.twitch.tv/streamer' },
+      requests: [],
+      latestSnapshot: {
+        overlays: {
+          candidates: [
+            { selector: 'div.wrapper > div.InjectLayout:nth-of-…', reasons: ['ad_overlay_keyword'] },
+            { selector: '#seventv-root', reasons: ['fixed_high_z'] },
+            { selector: 'div.video-player__default-player', reasons: ['ad_overlay_keyword'] },
+            { selector: 'div.stream-display-ad__wrapper_squeezeback', reasons: ['ad_overlay_keyword'] },
+          ],
+        },
+      },
+      privacyIntel: {
+        antiAdblockProbes: [
+          { target: '.adsbox.stream-display-ad__wrapper', api: 'dom_bait_insert', count: 1 },
+          { target: '.adsbox.stream-display-ad__wrapper', api: 'getComputedStyle', count: 1 },
+        ],
+        firstPartyAdProxies: [
+          { host: 'www.twitch.tv', prefix: '/r/ts/', count: 12, reasons: ['ad_proxy_path'] },
+        ],
+      },
+      killTree: kt,
+    });
+
+    assert.doesNotMatch(rules, /\|\|www\.twitch\.tv\/\$script/);
+    assert.doesNotMatch(rules, /amazon-ivs-wasmworker.*\$script/);
+    assert.doesNotMatch(rules, /nth-of-…/);
+    assert.doesNotMatch(rules, /#seventv-root/);
+    assert.doesNotMatch(rules, /video-player__default-player/);
+    assert.match(rules, /twitch\.tv##div\.stream-display-ad__wrapper_squeezeback/);
+    assert.match(rules, /\|\|www\.twitch\.tv\/r\/ts\/\$domain=twitch\.tv/);
+    assert.match(rules, /! Anti-adblock bait targets probed \(\.adsbox\.stream-display-ad__wrapper\)/);
+  });
 });

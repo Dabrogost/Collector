@@ -2,7 +2,7 @@ import { getHostname, getRegistrableDomain } from './classify.js';
 import { mergeChildTargetEvents, truncateString } from './util.js';
 import { extractCallerScriptFromStack } from './privacy-intel.js';
 
-const CORE_FIRST_PARTY_PATH_RE = /\/(?:_next\/static\/|ytmainappweb\/|js\/concat\b|player_es6)/i;
+const CORE_FIRST_PARTY_PATH_RE = /\/(?:_next\/static\/|ytmainappweb\/|js\/concat\b|player_es6|amazon-ivs-wasmworker|player-core)/i;
 
 function isBlockedByClient(req) {
   return Boolean(req?.failed) && /ERR_BLOCKED_BY_CLIENT/i.test(String(req?.errorText || ''));
@@ -46,6 +46,20 @@ export function buildKillTree({
   const pageHost = (session?.hostname || '').toLowerCase();
   const pageReg = getRegistrableDomain(pageHost) || pageHost;
   const pageDocBase = stripHash(session?.url || '');
+  const pageOriginUrls = new Set(
+    pageHost
+      ? [
+          `https://${pageHost}/`,
+          `https://${pageHost}`,
+          `http://${pageHost}/`,
+          `http://${pageHost}`,
+        ]
+      : [],
+  );
+  const isPageDocumentUrl = (u) => {
+    const clean = stripHash(u).toLowerCase();
+    return Boolean(u) && (stripHash(u) === pageDocBase || pageOriginUrls.has(clean));
+  };
 
   const scriptObfByUrl = new Map();
   for (const sc of scripts) {
@@ -75,7 +89,7 @@ export function buildKillTree({
     const docUrl = stripHash(req.url);
     if (!docUrl || docUrl === pageDocBase) continue;
     const caller = pickRealInitiatorUrl(req);
-    if (caller && caller !== pageDocBase && caller !== docUrl && !iframeLoaderByUrl.has(docUrl)) {
+    if (caller && !isPageDocumentUrl(caller) && caller !== docUrl && !iframeLoaderByUrl.has(docUrl)) {
       iframeLoaderByUrl.set(docUrl, caller);
     }
   }
@@ -111,22 +125,22 @@ export function buildKillTree({
       }
     }
     const isScriptReq = req.resourceType === 'Script' || (req.tags || []).includes('script');
-    if (caller === pageDocBase && isScriptReq && reqUrl && reqUrl !== pageDocBase) {
+    if (isPageDocumentUrl(caller) && isScriptReq && reqUrl && !isPageDocumentUrl(reqUrl)) {
       pageLoadedScripts.add(reqUrl);
       if (!firstSeenOrder.has(reqUrl)) firstSeenOrder.set(reqUrl, reqSeq++);
     }
-    if (!caller || caller === pageDocBase) continue;
+    if (!caller || isPageDocumentUrl(caller)) continue;
 
     ensureDirectList(caller).push(req);
 
-    if (isScriptReq && reqUrl !== caller && reqUrl !== pageDocBase) {
+    if (isScriptReq && reqUrl !== caller && !isPageDocumentUrl(reqUrl)) {
       if (!firstSeenOrder.has(reqUrl)) firstSeenOrder.set(reqUrl, reqSeq++);
       if (!spawnedScriptsGraph.has(caller)) spawnedScriptsGraph.set(caller, new Set());
       spawnedScriptsGraph.get(caller).add(reqUrl);
       spawnedScriptSet.add(reqUrl);
     }
 
-    if (req.resourceType === 'Document' && reqUrl !== caller && reqUrl !== pageDocBase) {
+    if (req.resourceType === 'Document' && reqUrl !== caller && !isPageDocumentUrl(reqUrl)) {
       if (!spawnedIframesGraph.has(caller)) spawnedIframesGraph.set(caller, new Set());
       spawnedIframesGraph.get(caller).add(reqUrl);
     }

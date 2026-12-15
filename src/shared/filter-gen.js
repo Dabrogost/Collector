@@ -31,6 +31,21 @@ const ANTI_ADBLOCK_SCRIPTLETS = {
   adBlockDetected: (dom) => `${dom}##+js(set, adBlockDetected, false)`,
 };
 
+const GENERIC_WRAPPER_RE = /(?:video-player__default-player|celebration__overlay)/i;
+const REAL_AD_OVERLAY_INDICATOR_RE =
+  /(?:stream-display-ad|squeezeback|paywall|modal|consent|adunit|ad-slot|ad_slot)/i;
+const EXT_COSMETIC_NOISE_RE = /(?:^|[#.\s>])(?:seventv|grammarly|lastpass|1password|bitwarden)/i;
+
+export function isValidCosmeticSelector(sel) {
+  if (!sel || typeof sel !== 'string') return false;
+  if (sel.includes('…') || sel.includes('...')) return false;
+  if (EXT_COSMETIC_NOISE_RE.test(sel)) return false;
+  if (GENERIC_WRAPPER_RE.test(sel) && !REAL_AD_OVERLAY_INDICATOR_RE.test(sel)) {
+    return false;
+  }
+  return true;
+}
+
 function isBlockedByClient(req) {
   return Boolean(req?.failed) && /ERR_BLOCKED_BY_CLIENT/i.test(String(req?.errorText || ''));
 }
@@ -126,6 +141,11 @@ export function generateSuggestedFilters({
     }
     if (tier1.length >= 40) break;
   }
+  for (const proxy of privacyIntel?.firstPartyAdProxies || []) {
+    if (tier1.length >= 45) break;
+    if (!proxy?.host || !proxy?.prefix) continue;
+    addRule(tier1, `||${proxy.host}${proxy.prefix}$domain=${pageDomain}`);
+  }
   for (const req of requests) {
     if (tier1.length >= 50) break;
     if (!req?.isThirdParty || isBlockedByClient(req) || req.failed) continue;
@@ -164,6 +184,15 @@ export function generateSuggestedFilters({
     }
     try {
       const u = new URL(root.scriptUrl);
+      if (u.pathname === '/' || /\.(?:html?|php|aspx?)$/i.test(u.pathname)) {
+        continue;
+      }
+      if (getRegistrableDomain(u.hostname) === pageDomain) {
+        const adRatio = root.adOrBlockedRequests / Math.max(1, root.totalDownstreamRequests || 0);
+        if (root.adOrBlockedRequests < 3 || adRatio < 0.5) {
+          continue;
+        }
+      }
       const rule = `||${u.hostname}${u.pathname}$script,domain=${pageDomain}`;
       if (!emittedRules.has(rule)) {
         emittedRules.add(rule);
@@ -216,10 +245,13 @@ export function generateSuggestedFilters({
     }
   }
 
-  const baitTargets = (privacyIntel?.antiAdblockProbes || [])
-    .slice(0, 5)
-    .map((b) => b.target)
-    .filter(Boolean);
+  const baitTargets = Array.from(
+    new Set(
+      (privacyIntel?.antiAdblockProbes || [])
+        .map((b) => b.target)
+        .filter(Boolean),
+    ),
+  ).slice(0, 5);
   if (baitTargets.length > 0) {
     tier4.push(`! Anti-adblock bait targets probed (${baitTargets.join(', ')})`);
   }
@@ -239,7 +271,7 @@ export function generateSuggestedFilters({
       candidates
         .filter(
           (c) =>
-            c.selector &&
+            isValidCosmeticSelector(c.selector) &&
             (c.reasons?.includes('large_viewport_overlay') ||
               c.reasons?.includes('fixed_high_z') ||
               c.reasons?.includes('ad_overlay_keyword')),

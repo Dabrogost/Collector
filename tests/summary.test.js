@@ -518,7 +518,39 @@ describe('summary.js & bundle layout', () => {
           tags: ['script'],
           initiator: { url: 'https://video.example.com/player.js', stack: [] },
         },
+        {
+          requestId: 'req-1p-proxy',
+          url: 'https://video.example.com/r/ts/rs/tq-forensics/adforensics_basicv3.js',
+          method: 'GET',
+          status: 200,
+          resourceType: 'Script',
+          isThirdParty: false,
+          tags: ['script'],
+        },
+        {
+          requestId: 'req-ssai-m3u8',
+          url: 'https://cdn.stream.net/hls/live-ad.m3u8',
+          method: 'GET',
+          status: 200,
+          resourceType: 'Fetch',
+          mimeType: 'application/vnd.apple.mpegurl',
+          isThirdParty: true,
+          tags: ['xhr/fetch', 'manifest'],
+          bodyHash: 'dddd1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222',
+        },
       ],
+      bodiesByHash: new Map([
+        ...sampleData.bodiesByHash.entries(),
+        [
+          'dddd1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222',
+          {
+            hash: 'dddd1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222',
+            ext: 'm3u8',
+            content: '#EXTM3U\n#EXT-X-DATERANGE:ID="maf-1",CLASS="twitch-maf-ad",X-TTV-MAF-AD-PRIMARY-POD="6"\n',
+            size: 80,
+          },
+        ],
+      ]),
       events: [
         ...sampleData.events,
         { kind: 'audit', code: 'BounceTrackingIssue', summary: 'sites=tracker.evil.net', timestamp: 1700000003700 },
@@ -589,6 +621,10 @@ describe('summary.js & bundle layout', () => {
     assert.match(md, /incl\. 1 in cross-origin iframes/);
     assert.match(md, /### Rotating \/ DGA Ad-Recovery Domains/);
     assert.match(md, /7\.athwartwhoafat\.com/);
+    assert.match(md, /### First-Party Ad-Proxy & Bounce Endpoints/);
+    assert.match(md, /\/r\/ts\//);
+    assert.match(md, /### HLS \/ DASH SSAI & MAF Ad Markers/);
+    assert.match(md, /twitch-maf-ad/);
     assert.match(md, /### Runtime Unpacked Payloads & Workers/);
     assert.match(md, /Prebid\.js v9\.53\.2:/);
     assert.match(md, /https:\/\/tracker\.evil\.net\/fp\.js/);

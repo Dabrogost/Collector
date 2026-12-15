@@ -2,6 +2,7 @@ import { getHostname, getRegistrableDomain, isMediaOrManifestRequest } from './c
 import { formatDuration, mergeChildTargetEvents, truncateString } from './util.js';
 import { analyzePrivacyAndTracking } from './privacy-intel.js';
 import { buildKillTree } from './kill-tree.js';
+import { isValidCosmeticSelector } from './filter-gen.js';
 
 function mdCell(val) {
   return String(val ?? '')
@@ -128,10 +129,13 @@ export function generateSummaryMarkdown({
   scripts = [],
   events = [],
   latestSnapshot = null,
+  bodiesByHash = null,
   privacyIntel = null,
   killTree = null,
 }) {
-  const intel = privacyIntel || analyzePrivacyAndTracking({ session, requests, scripts, events, latestSnapshot });
+  const intel =
+    privacyIntel ||
+    analyzePrivacyAndTracking({ session, requests, scripts, events, latestSnapshot, bodiesByHash });
   const kt = killTree || buildKillTree({ session, requests, scripts, events, privacyIntel: intel });
   const lines = [];
   const totalRequests = requests.length;
@@ -518,7 +522,13 @@ export function generateSummaryMarkdown({
   const cosmeticSelectors = Array.from(
     new Set(
       overlayCandidates
-        .filter((c) => c.selector && (c.reasons?.includes('large_viewport_overlay') || c.reasons?.includes('fixed_high_z') || c.reasons?.includes('ad_overlay_keyword')))
+        .filter(
+          (c) =>
+            isValidCosmeticSelector(c.selector) &&
+            (c.reasons?.includes('large_viewport_overlay') ||
+              c.reasons?.includes('fixed_high_z') ||
+              c.reasons?.includes('ad_overlay_keyword')),
+        )
         .map((c) => c.selector),
     ),
   ).slice(0, 10);
@@ -626,6 +636,8 @@ export function generateSummaryMarkdown({
   const baitProbes = intel.antiAdblockProbes || [];
   const cnameSuspects = intel.cnameAndInfra?.suspects || [];
   const dgaDomains = intel.dgaDomains || [];
+  const firstPartyAdProxies = intel.firstPartyAdProxies || [];
+  const ssaiManifests = intel.ssaiManifests || null;
   const unpackedPayloads = intel.unpackedPayloads || [];
   const exfiltrations = intel.idExfiltration || [];
   const redirectChains = intel.redirectChains || [];
@@ -647,6 +659,8 @@ export function generateSummaryMarkdown({
     baitProbes.length > 0 ||
     cnameSuspects.length > 0 ||
     dgaDomains.length > 0 ||
+    firstPartyAdProxies.length > 0 ||
+    (ssaiManifests?.manifestsWithAdMarkers ?? 0) > 0 ||
     unpackedPayloads.length > 0 ||
     exfiltrations.length > 0 ||
     redirectChains.length > 0 ||
@@ -787,12 +801,48 @@ export function generateSummaryMarkdown({
     lines.push('');
   }
 
+  if (firstPartyAdProxies.length > 0) {
+    lines.push('### First-Party Ad-Proxy & Bounce Endpoints');
+    lines.push('');
+    lines.push('| Host | Path Prefix | Requests | Signals | Redirect Target |');
+    lines.push('| --- | --- | ---: | --- | --- |');
+    for (const p of firstPartyAdProxies.slice(0, 25)) {
+      lines.push(
+        `| \`${mdCell(p.host)}\` | \`${mdCell(p.prefix)}\` | ${p.count} | ${mdCell(p.reasons.join(', '))} | ${mdCell(p.redirectTargets?.length ? p.redirectTargets.join(', ') : '-')} |`,
+      );
+    }
+    lines.push('');
+  }
+
+  if ((ssaiManifests?.manifestsWithAdMarkers ?? 0) > 0) {
+    lines.push('### HLS / DASH SSAI & MAF Ad Markers');
+    lines.push('');
+    lines.push(
+      `- **Manifests scanned:** ${ssaiManifests.totalManifestsScanned} (${ssaiManifests.manifestsWithAdMarkers} with ad markers: ${ssaiManifests.stitchedAdCount} stitched video ads, ${ssaiManifests.mafDisplayAdCount} MAF/display ads, ${ssaiManifests.cueTriggerCount} trigger/cue tags)`,
+    );
+    lines.push('');
+    if (ssaiManifests.markers?.length > 0) {
+      lines.push('| Kind | Class / Tag | Host | Count | Sample Line |');
+      lines.push('| --- | --- | --- | ---: | --- |');
+      for (const m of ssaiManifests.markers.slice(0, 20)) {
+        lines.push(
+          `| ${mdCell(m.kind)} | \`${mdCell(m.className)}\` | \`${mdCell(m.manifestHost)}\` | ${m.count} | \`${mdCell(truncateString(m.sampleLine, 100))}\` |`,
+        );
+      }
+      lines.push('');
+    }
+  }
+
   if (redirectChains.length > 0) {
     lines.push('### Multi-Hop Redirect / Bounce Chains');
     lines.push('');
     for (const rc of redirectChains.slice(0, 15)) {
       const hopStr = rc.chain.map((h) => `\`${mdCell(truncateString(h.url, 80))}\` (${h.status ?? '-'})`).join(' -> ');
-      lines.push(`- **${rc.hops} hops${rc.crossDomain ? ' (cross-domain)' : ''}:** ${hopStr}${rc.errorText ? ` [${mdCell(rc.errorText)}]` : ''}`);
+      const tagParts = [];
+      if (rc.crossDomain) tagParts.push('cross-domain');
+      if ((rc.count || 1) > 1) tagParts.push(`${rc.count}x`);
+      const tagSuffix = tagParts.length > 0 ? ` (${tagParts.join(', ')})` : '';
+      lines.push(`- **${rc.hops} hops${tagSuffix}:** ${hopStr}${rc.errorText ? ` [${mdCell(rc.errorText)}]` : ''}`);
     }
     lines.push('');
   }
