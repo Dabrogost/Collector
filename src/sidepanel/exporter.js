@@ -10,6 +10,8 @@ import { inferExtension } from '../shared/classify.js';
 import { buildHar } from '../shared/har.js';
 import { generateSummaryMarkdown } from '../shared/summary.js';
 import { analyzePrivacyAndTracking } from '../shared/privacy-intel.js';
+import { buildKillTree } from '../shared/kill-tree.js';
+import { generateSuggestedFilters } from '../shared/filter-gen.js';
 import { loadFullSessionData, getSetting, setSetting, deleteSetting } from '../shared/db.js';
 
 const EXPORT_DIR_SETTING_KEY = 'exportDirHandle';
@@ -51,11 +53,24 @@ export function buildBundleFiles({
 
   const wsEvents = events.filter((e) => e.kind === 'ws' || e.kind === 'sse');
   const auditEvents = events.filter((e) => e.kind === 'audit');
+  const unpackedEvents = events.filter(
+    (e) => e.kind === 'hook' && (String(e.hookType || '').startsWith('unpack_') || e.hookType === 'worker_spawn'),
+  );
   const targetEvents = mergeChildTargetEvents(events);
   const hasScreenshot = Boolean(
     latestSnapshot?.screenshotHash && bodiesByHash.get(latestSnapshot.screenshotHash),
   );
-  const privacyIntel = analyzePrivacyAndTracking({ session, requests, events, latestSnapshot });
+  const privacyIntel = analyzePrivacyAndTracking({ session, requests, scripts, events, latestSnapshot });
+  const killTree = buildKillTree({ session, requests, scripts, events, privacyIntel });
+  const suggestedRules = generateSuggestedFilters({
+    session,
+    requests,
+    scripts,
+    events,
+    latestSnapshot,
+    privacyIntel,
+    killTree,
+  });
   const trackingPixelsCount =
     (privacyIntel.domTracking?.pixels?.length || 0) +
     (privacyIntel.domTracking?.hiddenIframes?.length || 0);
@@ -86,7 +101,11 @@ export function buildBundleFiles({
       childTargets: targetEvents.length,
       auditEvents: auditEvents.length,
       fingerprintEvents: privacyIntel.fingerprinting?.totalCalls ?? 0,
+      iframeFingerprintEvents: privacyIntel.fingerprinting?.iframeCalls ?? 0,
       cnameSuspects: privacyIntel.cnameAndInfra?.suspects?.length ?? 0,
+      dgaDomains: privacyIntel.dgaDomains?.length ?? 0,
+      unpackedPayloads: privacyIntel.unpackedPayloads?.length ?? 0,
+      killTreeRoots: killTree.roots?.length ?? 0,
       idExfiltrations: privacyIntel.idExfiltration?.length ?? 0,
       trackingPixels: trackingPixelsCount,
       hasScreenshot,
@@ -98,7 +117,7 @@ export function buildBundleFiles({
   // 2. summary.md
   files.set(
     'summary.md',
-    generateSummaryMarkdown({ session, requests, scripts, events, latestSnapshot, privacyIntel }),
+    generateSummaryMarkdown({ session, requests, scripts, events, latestSnapshot, privacyIntel, killTree }),
   );
 
   // 3. dom/*
@@ -165,6 +184,8 @@ export function buildBundleFiles({
     const wsJsonl = wsEvents.map((e) => JSON.stringify(e)).join('\n');
     files.set('network/websockets.jsonl', `${wsJsonl}\n`);
   }
+  files.set('network/kill-tree.json', JSON.stringify(killTree, null, 2));
+  files.set('filters/suggested-rules.txt', suggestedRules);
 
   // network/bodies/<sha256-prefix-12>.<ext>
   const writtenBodyFiles = new Map(); // filename -> full hash (collision guard)
@@ -246,6 +267,10 @@ export function buildBundleFiles({
   if (auditEvents.length > 0) {
     const auditsJsonl = auditEvents.map((e) => JSON.stringify(e)).join('\n');
     files.set('runtime/audits.jsonl', `${auditsJsonl}\n`);
+  }
+  if (unpackedEvents.length > 0) {
+    const unpackedJsonl = unpackedEvents.map((e) => JSON.stringify(e)).join('\n');
+    files.set('runtime/unpacked.jsonl', `${unpackedJsonl}\n`);
   }
 
   return {

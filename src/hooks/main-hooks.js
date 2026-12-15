@@ -18,6 +18,9 @@
   const BAIT_HIDDEN_STYLE_RE =
     /display\s*:\s*none|visibility\s*:\s*hidden|width\s*:\s*1px|height\s*:\s*1px|left\s*:\s*-\d+|top\s*:\s*-\d+/i;
   const PIXEL_URL_RE = /(?:pixel|beacon|track|collect|impression|adview|sync|px\.gif|1x1)/i;
+  const UNPACK_SIGNAL_RE =
+    /(?:https?:\/\/|function\s*\(|=>|\beval\b|\bwindow\b|\bdocument\b|adshield|prebid|taboola|doubleclick|criteo|pbjs|bidder|\{"[a-zA-Z0-9_-]+":)/i;
+  const DOM_INJECT_TAG_RE = /<(?:script|iframe)\b/i;
   const TIMER_KEYWORD_RE = /(?:ad|block|detect|bait|overlay|modal|paywall|check)/i;
   const DECORATIVE_TAGS = new Set(['img', 'svg', 'path', 'use', 'g', 'span', 'yt-icon']);
 
@@ -767,6 +770,179 @@
                     stack,
                   });
                 }
+              }
+            }
+          } catch {}
+          return Reflect.apply(target, thisArg, argArray);
+        },
+      });
+    } catch {}
+  }
+
+  // 13. Runtime unpacking, Blob URL, Worker & HTML-injection hooks
+  if (typeof globalThis.atob === 'function') {
+    try {
+      const origAtob = globalThis.atob;
+      globalThis.atob = new Proxy(origAtob, {
+        apply(target, thisArg, argArray) {
+          const decoded = Reflect.apply(target, thisArg, argArray);
+          try {
+            if (typeof decoded === 'string' && decoded.length >= 64 && UNPACK_SIGNAL_RE.test(decoded)) {
+              const stack = captureCallerStack(2);
+              if (!isInternalCall(stack) && allowDedupe(`unpack_atob:${decoded.slice(0, 60)}:${stack[0] || ''}`, 5)) {
+                pushEvent('hook', 'unpack_atob', {
+                  api: 'atob',
+                  length: decoded.length,
+                  preview: trunc(decoded, 1500),
+                  stack,
+                });
+              }
+            }
+          } catch {}
+          return decoded;
+        },
+      });
+    } catch {}
+  }
+
+  if (globalThis.TextDecoder?.prototype?.decode) {
+    try {
+      const origTdDecode = globalThis.TextDecoder.prototype.decode;
+      globalThis.TextDecoder.prototype.decode = new Proxy(origTdDecode, {
+        apply(target, thisArg, argArray) {
+          const decoded = Reflect.apply(target, thisArg, argArray);
+          try {
+            if (typeof decoded === 'string' && decoded.length >= 256 && UNPACK_SIGNAL_RE.test(decoded)) {
+              const stack = captureCallerStack(2);
+              if (!isInternalCall(stack) && allowDedupe(`unpack_td:${decoded.slice(0, 60)}:${stack[0] || ''}`, 5)) {
+                pushEvent('hook', 'unpack_text_decoder', {
+                  api: 'TextDecoder.decode',
+                  length: decoded.length,
+                  preview: trunc(decoded, 1500),
+                  stack,
+                });
+              }
+            }
+          } catch {}
+          return decoded;
+        },
+      });
+    } catch {}
+  }
+
+  if (globalThis.URL && typeof globalThis.URL.createObjectURL === 'function') {
+    try {
+      const origCreateObjectURL = globalThis.URL.createObjectURL;
+      globalThis.URL.createObjectURL = new Proxy(origCreateObjectURL, {
+        apply(target, thisArg, argArray) {
+          const blobUrl = Reflect.apply(target, thisArg, argArray);
+          try {
+            const obj = argArray[0];
+            if (
+              typeof globalThis.Blob === 'function' &&
+              obj instanceof globalThis.Blob &&
+              obj.size > 0 &&
+              obj.size <= 512 * 1024 &&
+              (!obj.type || /(?:javascript|ecmascript|html|json|text)/i.test(obj.type)) &&
+              typeof obj.text === 'function'
+            ) {
+              const stack = captureCallerStack(2);
+              if (!isInternalCall(stack) && allowDedupe(`unpack_blob:${obj.size}:${stack[0] || ''}`, 10)) {
+                const mimeType = trunc(obj.type || '', 100);
+                const size = obj.size;
+                const urlStr = trunc(blobUrl, 200);
+                obj.text()
+                  .then((txt) => {
+                    pushEvent('hook', 'unpack_blob_url', {
+                      api: 'URL.createObjectURL',
+                      blobUrl: urlStr,
+                      mimeType,
+                      size,
+                      length: txt.length,
+                      preview: trunc(txt, 2000),
+                      stack,
+                    });
+                  })
+                  .catch(() => {});
+              }
+            }
+          } catch {}
+          return blobUrl;
+        },
+      });
+    } catch {}
+  }
+
+  for (const [ctorName, ctor] of [
+    ['Worker', globalThis.Worker],
+    ['SharedWorker', globalThis.SharedWorker],
+  ]) {
+    if (typeof ctor === 'function') {
+      try {
+        globalThis[ctorName] = new Proxy(ctor, {
+          construct(target, argArray, newTarget) {
+            try {
+              const stack = captureCallerStack(2);
+              const url = String(argArray[0] ?? '');
+              if (!isInternalCall(stack) && allowDedupe(`worker:${url.slice(0, 120)}:${stack[0] || ''}`, 5)) {
+                pushEvent('hook', 'worker_spawn', {
+                  api: ctorName,
+                  url: trunc(url, 500),
+                  workerType: argArray[1]?.type || 'classic',
+                  stack,
+                });
+              }
+            } catch {}
+            return Reflect.construct(target, argArray, newTarget);
+          },
+        });
+      } catch {}
+    }
+  }
+
+  for (const writeMethod of ['write', 'writeln']) {
+    if (globalThis.Document?.prototype?.[writeMethod]) {
+      try {
+        const origWrite = globalThis.Document.prototype[writeMethod];
+        globalThis.Document.prototype[writeMethod] = new Proxy(origWrite, {
+          apply(target, thisArg, argArray) {
+            try {
+              const html = argArray.map((a) => String(a ?? '')).join('');
+              if (DOM_INJECT_TAG_RE.test(html)) {
+                const stack = captureCallerStack(2);
+                if (!isInternalCall(stack) && allowDedupe(`dom_inject:${html.slice(0, 60)}:${stack[0] || ''}`, 5)) {
+                  pushEvent('hook', 'unpack_dom_inject', {
+                    api: `document.${writeMethod}`,
+                    length: html.length,
+                    preview: trunc(html, 1200),
+                    stack,
+                  });
+                }
+              }
+            } catch {}
+            return Reflect.apply(target, thisArg, argArray);
+          },
+        });
+      } catch {}
+    }
+  }
+
+  if (globalThis.Element?.prototype?.insertAdjacentHTML) {
+    try {
+      const origInsertAdjacentHTML = globalThis.Element.prototype.insertAdjacentHTML;
+      globalThis.Element.prototype.insertAdjacentHTML = new Proxy(origInsertAdjacentHTML, {
+        apply(target, thisArg, argArray) {
+          try {
+            const html = String(argArray[1] ?? '');
+            if (DOM_INJECT_TAG_RE.test(html)) {
+              const stack = captureCallerStack(2);
+              if (!isInternalCall(stack) && allowDedupe(`dom_inject:${html.slice(0, 60)}:${stack[0] || ''}`, 5)) {
+                pushEvent('hook', 'unpack_dom_inject', {
+                  api: 'insertAdjacentHTML',
+                  length: html.length,
+                  preview: trunc(html, 1200),
+                  stack,
+                });
               }
             }
           } catch {}

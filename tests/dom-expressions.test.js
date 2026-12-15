@@ -32,7 +32,7 @@ describe('injected page expressions & main-hooks.js', () => {
     }
   });
 
-  it('captures real caller frames in main-hooks.js without dropping calls under main-hooks.js sourceURL', async () => {
+  it('captures real caller frames and unpacking hooks in main-hooks.js without dropping calls under main-hooks.js sourceURL', async () => {
     const hookSrc = await fs.readFile(resolve(rootDir, 'src/hooks/main-hooks.js'), 'utf8');
     assert.doesNotThrow(() => new vm.Script(hookSrc));
 
@@ -42,6 +42,19 @@ describe('injected page expressions & main-hooks.js', () => {
     };
     function FakeStorage() {}
     FakeStorage.prototype.setItem = function setItem() {};
+    function FakeBlob(content, type = 'application/javascript') {
+      this._content = content;
+      this.type = type;
+      this.size = content.length;
+    }
+    FakeBlob.prototype.text = async function text() {
+      return this._content;
+    };
+    function FakeWorker(url) {
+      this.url = url;
+    }
+    function FakeElement() {}
+    FakeElement.prototype.insertAdjacentHTML = function insertAdjacentHTML() {};
 
     const ls = new FakeStorage();
     const FakeError = class extends Error {
@@ -73,6 +86,17 @@ describe('injected page expressions & main-hooks.js', () => {
       Storage: FakeStorage,
       localStorage: ls,
       sessionStorage: new FakeStorage(),
+      Blob: FakeBlob,
+      URL: {
+        createObjectURL() {
+          return 'blob:https://site.example/9999-1111';
+        },
+      },
+      Worker: FakeWorker,
+      Element: FakeElement,
+      atob(b64) {
+        return Buffer.from(b64, 'base64').toString('utf8');
+      },
     };
     sandbox.globalThis = sandbox;
 
@@ -82,17 +106,31 @@ describe('injected page expressions & main-hooks.js', () => {
     canvas.toDataURL();
     ls.setItem('_uid', 'token_1234567890');
 
+    // Runtime unpacking hooks: atob, Blob URL, Worker, insertAdjacentHTML
+    const secretPayload = 'window.__cfg={endpoint:"https://7.athwartwhoafat.com/player/site.example/"};';
+    sandbox.atob(Buffer.from(secretPayload, 'utf8').toString('base64'));
+    sandbox.URL.createObjectURL(new FakeBlob('self.onmessage = () => "worker payload";'));
+    new sandbox.Worker('blob:https://site.example/9999-1111');
+    new FakeElement().insertAdjacentHTML('beforeend', '<script src="https://evil.net/ad.js"></script>');
+
     // Simulate internal DOM scanner guard: must be ignored
     const scanSym = Symbol.for('__devtools_re_collector_internal_scan__');
     sandbox[scanSym] = true;
     canvas.toDataURL();
     sandbox[scanSym] = false;
 
+    await new Promise((r) => setTimeout(r, 15));
+
     const drained = sandbox[Symbol.for('__devtools_re_collector_hooks_v1__')].drain();
-    assert.equal(drained.events.length, 2);
-    assert.equal(drained.events[0].type, 'fp_canvas');
+    const types = drained.events.map((e) => e.type);
+    assert.equal(drained.events.length, 6);
+    assert.ok(types.includes('fp_canvas'));
+    assert.ok(types.includes('storage_write'));
+    assert.ok(types.includes('unpack_atob'));
+    assert.ok(types.includes('worker_spawn'));
+    assert.ok(types.includes('unpack_dom_inject'));
+    assert.ok(types.includes('unpack_blob_url'));
     assert.match(drained.events[0].data.stack[0], /https:\/\/tracker\.example\/fp\.js:42:10/);
-    assert.equal(drained.events[1].type, 'storage_write');
     assert.equal(drained.events[1].data.area, 'localStorage');
     assert.equal(drained.events[1].data.key, '_uid');
   });

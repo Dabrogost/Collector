@@ -2,6 +2,7 @@ import { base64ToBytes, sha256Hex, truncateString } from '../shared/util.js';
 import {
   addSnapshot,
   addEventsBulk,
+  getSessionEvents,
   getSessionScripts,
   putBodyIfAbsent,
   updateSession,
@@ -975,9 +976,9 @@ const ADTECH_DUMP_EXPRESSION = `(async () => {
 })()
 //# sourceURL=${INTERNAL_SOURCE_PREFIX}adtech-dump.js`;
 
-async function evalValue(tabId, expression, fallback = null, { awaitPromise = false } = {}) {
+async function evalValue(debuggeeOrTabId, expression, fallback = null, { awaitPromise = false } = {}) {
   try {
-    const res = await sendCdp(tabId, 'Runtime.evaluate', {
+    const res = await sendCdp(debuggeeOrTabId, 'Runtime.evaluate', {
       expression,
       returnByValue: true,
       awaitPromise,
@@ -1283,22 +1284,71 @@ export async function captureDomAndRuntimeSnapshot({ tabId, sessionId, trigger =
     screenshot = await captureViewportScreenshot(tabId);
   }
 
-  // Drain optional MAIN-world hooks ring buffer if enabled on page
-  const hookDrain = await evalValue(tabId, DRAIN_HOOKS_EXPRESSION, { active: false, events: [], dropped: 0 });
-  if (hookDrain?.active && Array.isArray(hookDrain.events) && hookDrain.events.length > 0) {
-    let mutationCount = 0;
-    const records = hookDrain.events.map((ev) => {
+  // Drain optional MAIN-world hooks ring buffer across top tab and active child OOPIF iframes
+  const allHookRecords = [];
+  let mutationCount = 0;
+  let totalHookDropped = 0;
+
+  const pushDrainedEvents = (drained, targetSessionId = null, frameUrl = '') => {
+    if (!drained?.active || !Array.isArray(drained.events) || drained.events.length === 0) return;
+    totalHookDropped += drained.dropped || 0;
+    for (const ev of drained.events) {
       const isMutation = ev.kind === 'mutation';
       if (isMutation) mutationCount += 1;
-      return {
+      allHookRecords.push({
         sessionId,
         kind: isMutation ? 'mutation' : 'hook',
         hookType: ev.type || ev.kind || 'hook',
+        targetSessionId,
+        frameUrl,
         timestamp: ev.timestamp || capturedAt,
         data: ev.data || ev,
-      };
-    });
-    await addEventsBulk(records);
+      });
+    }
+  };
+
+  const hookDrain = await evalValue(tabId, DRAIN_HOOKS_EXPRESSION, { active: false, events: [], dropped: 0 });
+  pushDrainedEvents(hookDrain, null, '');
+
+  let childFramesDrained = 0;
+  try {
+    const targetEvents = await getSessionEvents(sessionId, 'target');
+    const detachedIds = new Set();
+    const activeIframeIds = [];
+    const childUrlById = new Map();
+    for (const ev of targetEvents) {
+      if (ev.action === 'detached' && ev.childSessionId) {
+        detachedIds.add(ev.childSessionId);
+      } else if (ev.childSessionId) {
+        if (ev.url) childUrlById.set(ev.childSessionId, ev.url);
+        if (ev.targetType === 'iframe' && !activeIframeIds.includes(ev.childSessionId)) {
+          activeIframeIds.push(ev.childSessionId);
+        }
+      }
+    }
+    const liveIframes = activeIframeIds.filter((cid) => !detachedIds.has(cid)).slice(0, 40);
+    if (liveIframes.length > 0) {
+      const childDrains = await Promise.all(
+        liveIframes.map((cid) =>
+          Promise.race([
+            evalValue({ tabId, sessionId: cid }, DRAIN_HOOKS_EXPRESSION, { active: false, events: [], dropped: 0 }),
+            new Promise((resolve) =>
+              globalThis.setTimeout(() => resolve({ active: false, events: [], dropped: 0 }), 350),
+            ),
+          ]).then((res) => ({ cid, res })),
+        ),
+      );
+      for (const { cid, res } of childDrains) {
+        if (res?.active) childFramesDrained += 1;
+        pushDrainedEvents(res, cid, childUrlById.get(cid) || '');
+      }
+    }
+  } catch {
+    // Non-fatal if target events unavailable
+  }
+
+  if (allHookRecords.length > 0) {
+    await addEventsBulk(allHookRecords);
     if (mutationCount > 0) {
       await incrementSessionCounts(sessionId, { mutations: mutationCount });
     }
@@ -1346,7 +1396,8 @@ export async function captureDomAndRuntimeSnapshot({ tabId, sessionId, trigger =
     globalCount: globals?.count ?? globals?.globals?.length ?? 0,
     cookieCount: cookies.length,
     screenshotSize: screenshot?.size ?? 0,
-    hookEventsDrained: hookDrain?.events?.length ?? 0,
-    hookDropped: hookDrain?.dropped ?? 0,
+    hookEventsDrained: allHookRecords.length,
+    hookDropped: totalHookDropped,
+    childFramesDrained,
   };
 }

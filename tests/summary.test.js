@@ -157,6 +157,8 @@ describe('summary.js & bundle layout', () => {
       'dom/cdp-tree.json',
       'dom/overlays.json',
       'dom/mutations.jsonl',
+      'filters/suggested-rules.txt',
+      'network/kill-tree.json',
       'network/requests.har',
       'network/requests.jsonl',
       'network/bodies/111111111111.html',
@@ -506,6 +508,16 @@ describe('summary.js & bundle layout', () => {
             'Set-Cookie': 'sess_track=xyz; Path=/; SameSite=None; Secure',
           },
         },
+        {
+          requestId: 'req-dga',
+          url: 'https://7.athwartwhoafat.com/player/video.example.com/payload.js',
+          method: 'GET',
+          status: 200,
+          resourceType: 'Script',
+          isThirdParty: true,
+          tags: ['script'],
+          initiator: { url: 'https://video.example.com/player.js', stack: [] },
+        },
       ],
       events: [
         ...sampleData.events,
@@ -513,8 +525,16 @@ describe('summary.js & bundle layout', () => {
         {
           kind: 'hook',
           hookType: 'fp_canvas',
+          targetSessionId: 'child-1',
+          frameUrl: 'https://tracker.evil.net/frame.html',
           data: { api: 'canvas.toDataURL', stack: ['at f (https://tracker.evil.net/fp.js:10:2)'] },
           timestamp: 1700000003800,
+        },
+        {
+          kind: 'hook',
+          hookType: 'unpack_atob',
+          data: { api: 'atob', length: 90, preview: 'https://7.athwartwhoafat.com/player/video.example.com/', stack: ['at a (https://video.example.com/player.js:2:1)'] },
+          timestamp: 1700000003850,
         },
         {
           kind: 'hook',
@@ -557,12 +577,19 @@ describe('summary.js & bundle layout', () => {
     };
 
     const bundle = buildBundleFiles(richIntelData);
+    assert.ok(bundle.files.has('filters/suggested-rules.txt'));
+    assert.ok(bundle.files.has('network/kill-tree.json'));
     assert.ok(bundle.files.has('runtime/privacy-intel.json'));
     assert.ok(bundle.files.has('runtime/adtech.json'));
     assert.ok(bundle.files.has('runtime/audits.jsonl'));
+    assert.ok(bundle.files.has('runtime/unpacked.jsonl'));
 
     const md = bundle.files.get('summary.md');
     assert.match(md, /## 11\. Fingerprinting, Tracking & Privacy Intelligence/);
+    assert.match(md, /incl\. 1 in cross-origin iframes/);
+    assert.match(md, /### Rotating \/ DGA Ad-Recovery Domains/);
+    assert.match(md, /7\.athwartwhoafat\.com/);
+    assert.match(md, /### Runtime Unpacked Payloads & Workers/);
     assert.match(md, /Prebid\.js v9\.53\.2:/);
     assert.match(md, /https:\/\/tracker\.evil\.net\/fp\.js/);
     assert.match(md, /https:\/\/video\.example\.com\/ab\.js/);
@@ -571,6 +598,8 @@ describe('summary.js & bundle layout', () => {
     assert.match(md, /BounceTrackingIssue/);
     assert.match(md, /maxAge=session\)/);
     assert.doesNotMatch(md, /maxAge=sessiond/);
+    assert.match(md, /## 12\. Root-Cause Kill Tree & Generated Rules/);
+    assert.match(md, /https:\/\/video\.example\.com\/player\.js/);
     // Duplicate cosmetic selector should appear only once
     assert.equal((md.match(/example\.com###paywall-modal/g) || []).length, 1);
   });

@@ -1,0 +1,220 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { buildKillTree } from '../src/shared/kill-tree.js';
+import { generateSuggestedFilters } from '../src/shared/filter-gen.js';
+
+describe('kill-tree.js & filter-gen.js', () => {
+  it('traces transitive script spawning, child OOPIFs, redirect sync chains, and handles cycles safely', () => {
+    const data = {
+      session: { hostname: 'www.news.com', url: 'https://www.news.com/article' },
+      requests: [
+        // Core 1P app script with mixed assets
+        {
+          url: 'https://www.news.com/_next/static/app.js',
+          resourceType: 'Script',
+          isThirdParty: false,
+          tags: ['script'],
+          initiator: { url: 'https://www.news.com/article', stack: [] },
+        },
+        {
+          url: 'https://www.news.com/api/feed',
+          resourceType: 'Fetch',
+          isThirdParty: false,
+          tags: ['xhr/fetch'],
+          initiator: { url: 'https://www.news.com/_next/static/app.js', stack: [] },
+        },
+        // 3P root loader spawns child script, iframe, ad requests, and sync chain (plus cycle edge back to root)
+        {
+          url: 'https://cdn.adloader.com/boot.js',
+          resourceType: 'Script',
+          isThirdParty: true,
+          tags: ['script'],
+          initiator: { url: 'https://www.news.com/article', stack: [] },
+        },
+        {
+          url: 'https://cdn.adloader.com/child.js',
+          resourceType: 'Script',
+          isThirdParty: true,
+          tags: ['script'],
+          initiator: { stack: [{ url: 'https://cdn.adloader.com/boot.js', lineNumber: 10, columnNumber: 4 }] },
+        },
+        // Cycle edge back to boot.js
+        {
+          url: 'https://cdn.adloader.com/boot.js',
+          resourceType: 'Script',
+          isThirdParty: true,
+          tags: ['script'],
+          initiator: { stack: [{ url: 'https://cdn.adloader.com/child.js', lineNumber: 1, columnNumber: 1 }] },
+        },
+        {
+          url: 'https://sync.adloader.com/frame.html',
+          resourceType: 'Document',
+          isThirdParty: true,
+          tags: ['document'],
+          initiator: { stack: [{ url: 'https://cdn.adloader.com/child.js', lineNumber: 22, columnNumber: 2 }] },
+        },
+        {
+          url: 'https://bid.tracker.net/openrtb/auction',
+          resourceType: 'Fetch',
+          isThirdParty: true,
+          tags: ['xhr/fetch', 'ad/tracker-keyword'],
+          targetSessionId: 'child-ifr-1',
+          initiator: { stack: [{ url: 'https://sync.adloader.com/frame.html', lineNumber: 5, columnNumber: 1 }] },
+        },
+        {
+          url: 'https://match.dsp.com/sync',
+          resourceType: 'Image',
+          isThirdParty: true,
+          tags: ['ad/tracker-keyword'],
+          redirectChain: [{ url: 'https://rtb.adloader.com/bounce', status: 302 }],
+          initiator: { stack: [{ url: 'https://cdn.adloader.com/child.js', lineNumber: 45, columnNumber: 9 }] },
+        },
+      ],
+      scripts: [
+        { url: 'https://cdn.adloader.com/child.js', obfuscationScore: 65 },
+      ],
+      events: [
+        {
+          kind: 'target',
+          action: 'attached',
+          childSessionId: 'child-ifr-1',
+          targetType: 'iframe',
+          url: 'https://sync.adloader.com/frame.html',
+          timestamp: 100,
+        },
+      ],
+      privacyIntel: {
+        fingerprinting: { callers: [{ script: 'https://cdn.adloader.com/child.js', count: 3 }] },
+        writeAttribution: {
+          cookieWrites: [{ callerScript: 'https://cdn.adloader.com/boot.js', count: 2 }],
+          storageWrites: [],
+        },
+      },
+    };
+
+    const kt = buildKillTree(data);
+    assert.ok(kt.roots.length >= 2);
+    const top = kt.roots[0];
+    assert.equal(top.scriptUrl, 'https://cdn.adloader.com/boot.js');
+    assert.equal(top.safeToBlockHint, 'high');
+    assert.equal(top.obfuscationScore, 65);
+    assert.equal(top.fingerprintingCalls, 3);
+    assert.equal(top.cookieWrites, 2);
+    assert.equal(top.redirectSyncChains, 1);
+    assert.ok(top.totalDownstreamRequests >= 5);
+    assert.ok(top.spawnedDomains.includes('bid.tracker.net'));
+    assert.ok(top.spawnedIframes.includes('https://sync.adloader.com/frame.html'));
+
+    const appRoot = kt.roots.find((r) => r.scriptUrl.includes('_next/static/app.js'));
+    assert.ok(appRoot);
+    assert.equal(appRoot.safeToBlockHint, 'caution');
+  });
+
+  it('generates 4-tier uBlock Origin / AdGuard rules scoping mixed CDNs to paths and preserving consent params', () => {
+    const requests = [
+      // Mixed CDN (e.g. www.google.com style): 5 normal + 1 ad path
+      ...Array.from({ length: 5 }, (_, i) => ({
+        url: `https://cdn.shared.com/recaptcha/lib_${i}.js`,
+        isThirdParty: true,
+        status: 200,
+        tags: ['script'],
+      })),
+      {
+        url: 'https://cdn.shared.com/pagead/lvz?evtid=1',
+        isThirdParty: true,
+        status: 200,
+        tags: ['ad/tracker-keyword'],
+      },
+      // Dedicated ad tracker domain
+      {
+        url: 'https://pixel.puretracker.io/collect',
+        isThirdParty: true,
+        status: 200,
+        tags: ['ad/tracker-keyword'],
+      },
+    ];
+
+    const rulesText = generateSuggestedFilters({
+      session: { hostname: 'www.example.com', endedAt: Date.UTC(2026, 4, 1) },
+      requests,
+      events: [{ kind: 'hook', hookType: 'set_interval', data: { delay: 1000 } }],
+      latestSnapshot: {
+        adtech: { detectedTrackers: [{ name: '__benjiAdShieldBfa', type: 'object' }] },
+        overlays: {
+          scrollLock: { locked: true },
+          candidates: [
+            { selector: '#paywall-modal', reasons: ['fixed_high_z'] },
+            { selector: '#paywall-modal', reasons: ['ad_overlay_keyword'] },
+          ],
+        },
+      },
+      privacyIntel: {
+        dgaDomains: [
+          {
+            host: '7.athwartwhoafat.com',
+            score: 85,
+            publisherPathPattern: '/player/www.example.com/',
+          },
+        ],
+        idExfiltration: [
+          { sourceKey: '_uid', unblockedCount: 2, domains: ['exfil.tracker.net'] },
+        ],
+        redirectChains: [
+          {
+            crossDomain: true,
+            chain: [{ url: 'https://rtb.syncpartner.io/api/cksync?id=1', status: 302 }],
+          },
+        ],
+        trackingParams: [
+          { param: 'fbclid', host: 'pixel.puretracker.io', count: 3 },
+          { param: 'gdpr_consent', host: 'rtb.syncpartner.io', count: 5 },
+        ],
+        antiAdblockProbes: [{ target: '#ad-unit', api: 'getComputedStyle', count: 2 }],
+      },
+      killTree: {
+        roots: [
+          {
+            scriptUrl: 'https://www.example.com/_next/static/main.js',
+            safeToBlockHint: 'caution',
+            totalDownstreamRequests: 50,
+            adOrBlockedRequests: 10,
+            redirectSyncChains: 0,
+            fingerprintingCalls: 0,
+            spawnedDomains: [],
+          },
+          {
+            scriptUrl: 'https://ads.loader.net/sdk/boot.js',
+            safeToBlockHint: 'high',
+            totalDownstreamRequests: 25,
+            adOrBlockedRequests: 12,
+            redirectSyncChains: 2,
+            fingerprintingCalls: 1,
+            spawnedDomains: ['a.com', 'b.com'],
+          },
+        ],
+      },
+    });
+
+    // Tier 1: DGA host + publisher structural rule + pure tracker + path-scoped mixed CDN (never ||cdn.shared.com^!)
+    assert.match(rulesText, /\|\|7\.athwartwhoafat\.com\^\$third-party/);
+    assert.match(rulesText, /\*\/player\/www\.example\.com\/\*\$third-party/);
+    assert.match(rulesText, /\|\|exfil\.tracker\.net\^\$third-party/);
+    assert.match(rulesText, /\|\|rtb\.syncpartner\.io\/api\/cksync\$third-party/);
+    assert.match(rulesText, /\|\|pixel\.puretracker\.io\^\$third-party/);
+    assert.match(rulesText, /\|\|cdn\.shared\.com\/pagead\/lvz\$third-party,domain=example\.com/);
+    assert.doesNotMatch(rulesText, /^\|\|cdn\.shared\.com\^\$third-party$/m);
+
+    // Tier 2: Root loader included, caution 1P app excluded
+    assert.match(rulesText, /\|\|ads\.loader\.net\/sdk\/boot\.js\$script,domain=example\.com/);
+    assert.doesNotMatch(rulesText, /_next\/static\/main\.js\$script/);
+
+    // Tier 3: fbclid stripped, gdpr_consent NOT stripped
+    assert.match(rulesText, /\*\$removeparam=fbclid,domain=example\.com/);
+    assert.doesNotMatch(rulesText, /removeparam=gdpr_consent/);
+
+    // Tier 4: scroll-lock, __benjiAdShieldBfa scriptlet, deduplicated cosmetic
+    assert.match(rulesText, /example\.com##html,body:style\(overflow: auto !important\)/);
+    assert.match(rulesText, /example\.com##\+js\(aopr, __benjiAdShieldBfa\)/);
+    assert.equal((rulesText.match(/example\.com###paywall-modal/g) || []).length, 1);
+  });
+});

@@ -1,6 +1,7 @@
 import { getHostname, getRegistrableDomain, isMediaOrManifestRequest } from './classify.js';
 import { formatDuration, mergeChildTargetEvents, truncateString } from './util.js';
 import { analyzePrivacyAndTracking } from './privacy-intel.js';
+import { buildKillTree } from './kill-tree.js';
 
 function mdCell(val) {
   return String(val ?? '')
@@ -128,8 +129,10 @@ export function generateSummaryMarkdown({
   events = [],
   latestSnapshot = null,
   privacyIntel = null,
+  killTree = null,
 }) {
-  const intel = privacyIntel || analyzePrivacyAndTracking({ session, requests, events, latestSnapshot });
+  const intel = privacyIntel || analyzePrivacyAndTracking({ session, requests, scripts, events, latestSnapshot });
+  const kt = killTree || buildKillTree({ session, requests, scripts, events, privacyIntel: intel });
   const lines = [];
   const totalRequests = requests.length;
   const thirdPartyCount = requests.filter((r) => r.isThirdParty).length;
@@ -622,6 +625,8 @@ export function generateSummaryMarkdown({
   const fpCallers = intel.fingerprinting?.callers || [];
   const baitProbes = intel.antiAdblockProbes || [];
   const cnameSuspects = intel.cnameAndInfra?.suspects || [];
+  const dgaDomains = intel.dgaDomains || [];
+  const unpackedPayloads = intel.unpackedPayloads || [];
   const exfiltrations = intel.idExfiltration || [];
   const redirectChains = intel.redirectChains || [];
   const setCookieAudit = intel.setCookieAudit || [];
@@ -641,6 +646,8 @@ export function generateSummaryMarkdown({
     fpCallers.length > 0 ||
     baitProbes.length > 0 ||
     cnameSuspects.length > 0 ||
+    dgaDomains.length > 0 ||
+    unpackedPayloads.length > 0 ||
     exfiltrations.length > 0 ||
     redirectChains.length > 0 ||
     setCookieAudit.length > 0 ||
@@ -656,10 +663,9 @@ export function generateSummaryMarkdown({
     auditGroups.length > 0;
 
   if (!anySection11) {
-    lines.push('_No additional fingerprinting, CNAME cloaking, ID exfiltration, or tracking signals detected._');
+    lines.push('_No additional fingerprinting, CNAME cloaking, DGA domain, ID exfiltration, or tracking signals detected._');
     lines.push('');
-    return lines.join('\n');
-  }
+  } else {
 
   if (hasAdtech) {
     lines.push('### Ad-Tech, Header-Bidding & Consent State');
@@ -698,13 +704,41 @@ export function generateSummaryMarkdown({
   }
 
   if (fpCallers.length > 0) {
-    lines.push('### Browser Fingerprinting & Privacy Sandbox APIs');
+    const iframeNote =
+      intel.fingerprinting?.iframeCalls > 0 ? ` (incl. ${intel.fingerprinting.iframeCalls} in cross-origin iframes)` : '';
+    lines.push(`### Browser Fingerprinting & Privacy Sandbox APIs${iframeNote}`);
     lines.push('');
     lines.push('| Script | Categories | APIs | Calls |');
     lines.push('| --- | --- | --- | ---: |');
     for (const c of fpCallers.slice(0, 25)) {
       lines.push(
         `| \`${mdCell(truncateString(c.script, 140))}\` | ${mdCell(c.categories.join(', '))} | ${mdCell(c.apis.join(', '))} | ${c.count} |`,
+      );
+    }
+    lines.push('');
+  }
+
+  if (dgaDomains.length > 0) {
+    lines.push('### Rotating / DGA Ad-Recovery Domains');
+    lines.push('');
+    lines.push('| Score | Host | Signals | Requests | Sample Path |');
+    lines.push('| ---: | --- | --- | ---: | --- |');
+    for (const d of dgaDomains.slice(0, 25)) {
+      lines.push(
+        `| ${d.score} | \`${mdCell(d.host)}\` | ${mdCell(d.signals.join(', '))} | ${d.requestCount} | \`${mdCell(truncateString(d.samplePath || '/', 100))}\` |`,
+      );
+    }
+    lines.push('');
+  }
+
+  if (unpackedPayloads.length > 0) {
+    lines.push('### Runtime Unpacked Payloads & Workers');
+    lines.push('');
+    lines.push('| API | Caller Script | Size | Preview |');
+    lines.push('| --- | --- | ---: | --- |');
+    for (const u of unpackedPayloads.slice(0, 25)) {
+      lines.push(
+        `| ${mdCell(u.api)} | \`${mdCell(truncateString(u.callerScript, 110))}\` | ${u.length ?? 0} | \`${mdCell(truncateString(u.preview || u.url || '', 120))}\` |`,
       );
     }
     lines.push('');
@@ -835,6 +869,27 @@ export function generateSummaryMarkdown({
     }
     lines.push('');
   }
+  }
+
+  // 12. Root-Cause Kill Tree & Generated Rules
+  lines.push('## 12. Root-Cause Kill Tree & Generated Rules');
+  lines.push('');
+  const roots = kt.roots || [];
+  if (roots.length === 0) {
+    lines.push('_No multi-hop script loader chains detected. See `filters/suggested-rules.txt` for network/cosmetic rules._');
+  } else {
+    lines.push('| Hint | Downstream Reqs | Ad/Sync | 3P Domains | Root Script |');
+    lines.push('| --- | ---: | ---: | ---: | --- |');
+    for (const r of roots.slice(0, 15)) {
+      const adSync = r.adOrBlockedRequests + r.redirectSyncChains;
+      lines.push(
+        `| ${mdCell(r.safeToBlockHint)} | ${r.totalDownstreamRequests} | ${adSync} | ${r.spawnedDomains?.length || 0} | \`${mdCell(truncateString(r.scriptUrl, 130))}\` |`,
+      );
+    }
+    lines.push('');
+    lines.push('_Full dependency graph exported in `network/kill-tree.json`; ready-to-test rules in `filters/suggested-rules.txt`._');
+  }
+  lines.push('');
 
   return lines.join('\n');
 }

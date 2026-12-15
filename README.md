@@ -19,8 +19,8 @@
 - **Scripts & Obfuscation Triage:** Parsed script sources via `Debugger.getScriptSource` (including inline, `eval`, and `blob:` scripts) across the main tab, cross-origin iframes (OOPIFs), and workers, with `Debugger.setSkipAllPauses({ skip: true })` to bypass `debugger;` loops and obfuscation scoring in `scripts/index.json`.
 - **DOM, Overlays, Pixels, Listeners & Screenshots:** Initial document HTML, pierced CDP DOM tree, serialized rendered HTML with Shadow DOM/template/iframe markers, overlay/ad candidates with matched CSS rules, hidden `1x1` tracking pixels, hidden sync iframes, `<link rel="preconnect">`, `DOMDebugger.getEventListeners` click/popunder listeners, `html`/`body` scroll-lock status, and viewport screenshots (`dom/screenshot.webp`).
 - **Runtime, Storage, Ad-Tech & Audits:** Console logs/exceptions, Chromium `Audits.issueAdded` warnings (3P cookies, bounce tracking, CSP), non-native `window` globals diff, cookies, `localStorage`, `sessionStorage`, `indexedDB` databases/stores, Cache Storage, Service Worker registrations, and live Prebid.js / GPT / `__tcfapi` / `__uspapi` / `__gpp` consent state (`runtime/adtech.json`).
-- **Optional MAIN-World Hooks (off by default):** Non-enumerable `Symbol` ring buffer logging dynamic DOM insertions, `JSON.parse` (>2 KB), `eval`/`Function`, `fetch`, `XMLHttpRequest.open`, `window.open`, `setInterval`/targeted `setTimeout`, `WebAssembly.instantiate`, browser fingerprinting (Canvas, WebGL, Audio, WebRTC, `userAgentData`, `getBattery`, `enumerateDevices`, `fonts.check`), Privacy Sandbox calls (`browsingTopics`, `runAdAuction`, `joinAdInterestGroup`), JS `document.cookie`/`Storage.setItem`/`sendBeacon`/`new Image().src`/`postMessage`/`BroadcastChannel` write attribution, and anti-adblock bait probing (`getComputedStyle` on bait elements).
-- **RE, Ad-Block & Privacy Intelligence Brief:** Auto-generated `summary.md` (Sections 1-11) and `runtime/privacy-intel.json` highlighting third-party domains, blocked vs. unblocked ad endpoints, CNAME cloaking & shared-IP suspects, cross-domain ID exfiltration, tracking query parameters, fingerprinting scripts, anti-adblock bait probes, and starter network/cosmetic/scriptlet filter leads.
+- **Optional MAIN-World Hooks (off by default):** Non-enumerable `Symbol` ring buffer injected across the main tab and cross-origin OOPIF iframes logging dynamic DOM insertions, `JSON.parse` (>2 KB), `eval`/`Function`, `fetch`, `XMLHttpRequest.open`, `window.open`, `setInterval`/targeted `setTimeout`, `WebAssembly.instantiate`, browser fingerprinting (Canvas, WebGL, Audio, WebRTC, `userAgentData`, `getBattery`, `enumerateDevices`, `fonts.check`), Privacy Sandbox calls (`browsingTopics`, `runAdAuction`, `joinAdInterestGroup`), JS `document.cookie`/`Storage.setItem`/`sendBeacon`/`new Image().src`/`postMessage`/`BroadcastChannel` write attribution, anti-adblock bait probing (`getComputedStyle` on bait elements), and runtime unpacking (`atob`, `TextDecoder.decode`, `URL.createObjectURL` blobs, `Worker`/`SharedWorker`, `document.write`/`insertAdjacentHTML`).
+- **RE, Ad-Block & Privacy Intelligence Brief:** Auto-generated `summary.md` (Sections 1-12), `runtime/privacy-intel.json`, `network/kill-tree.json`, and ready-to-test `filters/suggested-rules.txt` highlighting third-party domains, blocked vs. unblocked ad endpoints, CNAME cloaking & shared-IP suspects, rotating/DGA ad-recovery domains, cross-domain ID exfiltration, tracking query parameters, root-cause script Kill Tree, fingerprinting scripts, anti-adblock bait probes, and tiered uBlock Origin/AdGuard filter drafts.
 
 ## Build & Test
 
@@ -77,7 +77,10 @@ google-chrome --silent-debugger-extension-api
 │   ├── overlays.json
 │   ├── screenshot.webp       # captured when screenshot option is enabled
 │   └── mutations.jsonl       # included when MAIN-world hooks are enabled
+├── filters/
+│   └── suggested-rules.txt   # tiered uBlock Origin / AdGuard filter & scriptlet draft
 ├── network/
+│   ├── kill-tree.json        # root-cause loader -> spawned scripts/iframes/sync chains
 │   ├── requests.har
 │   ├── requests.jsonl
 │   ├── websockets.jsonl      # included when WebSocket or SSE frames are captured
@@ -90,9 +93,10 @@ google-chrome --silent-debugger-extension-api
     ├── audits.jsonl          # included when Chromium Audits issues are raised
     ├── console.jsonl
     ├── globals.json
-    ├── privacy-intel.json    # fingerprinting, CNAME/shared-IP, ID leaks & attribution
+    ├── privacy-intel.json    # fingerprinting, CNAME/shared-IP, DGA, ID leaks & attribution
     ├── storage.json
-    └── targets.json          # included when OOPIFs or workers are attached
+    ├── targets.json          # included when OOPIFs or workers are attached
+    └── unpacked.jsonl        # included when atob/TextDecoder/Blob/Worker hooks fire
 ```
 
 ## License

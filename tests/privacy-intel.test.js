@@ -292,4 +292,79 @@ describe('privacy-intel.js', () => {
     assert.equal(report.domTracking.hiddenIframes.length, 1);
     assert.equal(report.domTracking.preconnects.length, 1);
   });
+
+  it('detects rotating/DGA ad-recovery domains, unpacked payloads, and child OOPIF iframe fingerprinting', () => {
+    const report = analyzePrivacyAndTracking({
+      session: { hostname: 'www.yahoo.com' },
+      requests: [
+        {
+          url: 'https://7.athwartwhoafat.com/player/www.yahoo.com/6937a9c8.js',
+          isThirdParty: true,
+          status: 200,
+          responseHeaders: {
+            'Set-Cookie': 'img_fmjxcvj3h5f5fj1j3c5t5f5hj9=10158913-3243; Path=/; SameSite=None; Secure',
+          },
+          initiator: { url: 'https://s.yimg.com/obf.js', stack: [] },
+        },
+        {
+          url: 'https://wnsrvbjmeprtfrnfx.ay.delivery/config.js',
+          isThirdParty: true,
+          failed: true,
+          errorText: 'net::ERR_BLOCKED_BY_CLIENT',
+        },
+        {
+          url: 'https://s.yimg.com/static/logo.png',
+          isThirdParty: true,
+          status: 200,
+        },
+      ],
+      scripts: [{ url: 'https://s.yimg.com/obf.js', obfuscationScore: 65 }],
+      events: [
+        {
+          kind: 'hook',
+          hookType: 'fp_webgl',
+          targetSessionId: 'child-1',
+          frameUrl: 'https://safeframe.googlesyndication.com/frame.html',
+          data: { api: 'webgl.getParameter', stack: ['at f (https://ad.evil.net/fp.js:5:1)'] },
+        },
+        {
+          kind: 'hook',
+          hookType: 'unpack_atob',
+          data: {
+            api: 'atob',
+            length: 120,
+            preview: 'https://7.athwartwhoafat.com/player/www.yahoo.com/boot.js',
+            stack: ['at u (https://cdn.example.com/loader.js:11:2)'],
+          },
+        },
+        {
+          kind: 'hook',
+          hookType: 'worker_spawn',
+          data: {
+            api: 'Worker',
+            url: 'blob:https://www.yahoo.com/1111-2222',
+            stack: ['at w (https://cdn.example.com/loader.js:25:4)'],
+          },
+        },
+      ],
+    });
+
+    const dgaHosts = report.dgaDomains.map((d) => d.host);
+    assert.ok(dgaHosts.includes('7.athwartwhoafat.com'));
+    assert.ok(dgaHosts.includes('wnsrvbjmeprtfrnfx.ay.delivery'));
+    assert.ok(!dgaHosts.includes('s.yimg.com'));
+
+    const dga7 = report.dgaDomains.find((d) => d.host === '7.athwartwhoafat.com');
+    assert.ok(dga7.signals.includes('numeric_subdomain'));
+    assert.ok(dga7.signals.includes('publisher_host_in_path'));
+    assert.ok(dga7.signals.includes('obfuscated_cookie_name'));
+    assert.equal(dga7.publisherPathPattern, '/player/www.yahoo.com/');
+
+    assert.equal(report.fingerprinting.iframeCalls, 1);
+    assert.equal(report.fingerprinting.callers[0].fromChildIframe, true);
+
+    assert.equal(report.unpackedPayloads.length, 2);
+    assert.equal(report.unpackedPayloads[0].hookType, 'unpack_atob');
+    assert.equal(report.unpackedPayloads[1].hookType, 'worker_spawn');
+  });
 });

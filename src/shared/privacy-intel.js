@@ -100,6 +100,57 @@ const JSON_ID_FIELD_NAMES = [
 
 const NON_ID_VALUE_RE = /^(?:true|false|null|undefined|none|default|en|en-us|en_us|https?:\/\/)/i;
 
+const MAJOR_BENIGN_REG_DOMAINS = new Set([
+  'google.com',
+  'gstatic.com',
+  'googleapis.com',
+  'googleusercontent.com',
+  'youtube.com',
+  'ytimg.com',
+  'ggpht.com',
+  'googlevideo.com',
+  'reddit.com',
+  'redditstatic.com',
+  'redditmedia.com',
+  'redd.it',
+  'yahoo.com',
+  'yimg.com',
+  'cloudfront.net',
+  'akamaihd.net',
+  'akamaized.net',
+  'fastly.net',
+  'cloudflare.com',
+  'jsdelivr.net',
+  'unpkg.com',
+  'amazonaws.com',
+  'azureedge.net',
+  'github.com',
+  'githubusercontent.com',
+  'microsoft.com',
+  'apple.com',
+  'mozilla.org',
+  'w3.org',
+]);
+
+const EPHEMERAL_TLDS = new Set([
+  'xyz',
+  'top',
+  'click',
+  'buzz',
+  'club',
+  'cfd',
+  'sbs',
+  'shop',
+  'online',
+  'site',
+  'live',
+  'delivery',
+  'rest',
+  'icu',
+]);
+
+const OBFUSCATED_COOKIE_NAME_RE = /^(?:img_|[a-z]{1,4}_)[a-z0-9]{16,}$/i;
+
 function isInternalOrExtensionUrl(url) {
   const s = String(url || '');
   return (
@@ -278,20 +329,25 @@ function collectCandidateTokens(latestSnapshot) {
 function buildFingerprintingReport(events) {
   const byScript = new Map();
   let totalCalls = 0;
+  let iframeCalls = 0;
 
   for (const ev of events) {
     if (ev?.kind !== 'hook') continue;
     const category = FP_CATEGORIES[ev.hookType];
     if (!category) continue;
     totalCalls += 1;
+    const fromChildIframe = Boolean(ev.targetSessionId);
+    if (fromChildIframe) iframeCalls += 1;
 
-    const script = extractCallerScriptFromStack(ev.data?.stack) || '(inline/unknown)';
+    const script = extractCallerScriptFromStack(ev.data?.stack) || (ev.frameUrl ? `${ev.frameUrl} (inline)` : '(inline/unknown)');
     let entry = byScript.get(script);
     if (!entry) {
       entry = {
         script,
         categories: new Set(),
         apis: new Set(),
+        fromChildIframe: false,
+        frameUrls: new Set(),
         count: 0,
         samples: [],
       };
@@ -299,6 +355,10 @@ function buildFingerprintingReport(events) {
     }
     entry.categories.add(category);
     if (ev.data?.api) entry.apis.add(ev.data.api);
+    if (fromChildIframe) {
+      entry.fromChildIframe = true;
+      if (ev.frameUrl) entry.frameUrls.add(ev.frameUrl);
+    }
     entry.count += 1;
     if (entry.samples.length < 50) {
       entry.samples.push({
@@ -306,6 +366,8 @@ function buildFingerprintingReport(events) {
         api: ev.data?.api || ev.hookType,
         detail: ev.data?.detail || ev.data?.paramName || '',
         stackTop: extractCallerScriptFromStack(ev.data?.stack, true) || '',
+        fromChildIframe,
+        frameUrl: ev.frameUrl || '',
       });
     }
   }
@@ -315,12 +377,14 @@ function buildFingerprintingReport(events) {
       script: item.script,
       categories: Array.from(item.categories),
       apis: Array.from(item.apis),
+      fromChildIframe: item.fromChildIframe,
+      frameUrls: Array.from(item.frameUrls).slice(0, 10),
       count: item.count,
       samples: item.samples,
     }))
     .sort((a, b) => b.count - a.count);
 
-  return { totalCalls, callers };
+  return { totalCalls, iframeCalls, callers };
 }
 
 function buildWriteAttributionReport(events) {
@@ -333,7 +397,8 @@ function buildWriteAttributionReport(events) {
 
   for (const ev of events) {
     if (ev?.kind !== 'hook' || !WRITE_HOOK_TYPES.has(ev.hookType)) continue;
-    const callerScript = extractCallerScriptFromStack(ev.data?.stack) || '(inline/unknown)';
+    const fromChildIframe = Boolean(ev.targetSessionId);
+    const callerScript = extractCallerScriptFromStack(ev.data?.stack) || (ev.frameUrl ? `${ev.frameUrl} (inline)` : '(inline/unknown)');
     const stackTop = extractCallerScriptFromStack(ev.data?.stack, true) || '';
 
     let bucket;
@@ -383,6 +448,8 @@ function buildWriteAttributionReport(events) {
         ...extra,
         callerScript,
         stackTop,
+        fromChildIframe,
+        frameUrl: ev.frameUrl || '',
         count: 1,
       });
     }
@@ -763,17 +830,227 @@ function buildAuditsReport(events) {
   return Array.from(grouped.values()).sort((a, b) => b.count - a.count);
 }
 
+function shannonEntropy(str) {
+  if (!str) return 0;
+  const counts = new Map();
+  for (let i = 0; i < str.length; i += 1) {
+    counts.set(str[i], (counts.get(str[i]) || 0) + 1);
+  }
+  let ent = 0;
+  for (const c of counts.values()) {
+    const p = c / str.length;
+    ent -= p * Math.log2(p);
+  }
+  return ent;
+}
+
+function buildUnpackedPayloadsReport(events) {
+  const dedup = new Map();
+  for (const ev of events) {
+    if (ev?.kind !== 'hook') continue;
+    const isUnpack = String(ev.hookType || '').startsWith('unpack_') || ev.hookType === 'worker_spawn';
+    if (!isUnpack) continue;
+
+    const callerScript =
+      extractCallerScriptFromStack(ev.data?.stack) || (ev.frameUrl ? `${ev.frameUrl} (inline)` : '(inline/unknown)');
+    const rawPreview = ev.data?.preview || ev.data?.url || ev.data?.blobUrl || '';
+    const preview = truncateString(rawPreview, 400);
+    const key = `${ev.hookType}\0${callerScript}\0${preview.slice(0, 80)}`;
+    const existing = dedup.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else if (dedup.size < 100) {
+      dedup.set(key, {
+        hookType: ev.hookType,
+        api: ev.data?.api || ev.hookType,
+        callerScript,
+        stackTop: extractCallerScriptFromStack(ev.data?.stack, true) || '',
+        length: ev.data?.length ?? ev.data?.size ?? rawPreview.length,
+        url: ev.data?.url || ev.data?.blobUrl || '',
+        mimeType: ev.data?.mimeType || '',
+        preview,
+        fromChildIframe: Boolean(ev.targetSessionId),
+        frameUrl: ev.frameUrl || '',
+        count: 1,
+      });
+    }
+  }
+  return Array.from(dedup.values()).sort((a, b) => b.length - a.length || b.count - a.count);
+}
+
+function buildDgaDomainsReport(session, requests, scripts, events, idExfiltration) {
+  const pageHost = (session?.hostname || '').toLowerCase();
+  const pageReg = getRegistrableDomain(pageHost) || pageHost;
+
+  const obfuscatedScriptUrls = new Set(
+    (scripts || []).filter((s) => (s.obfuscationScore || 0) >= 40 && s.url).map((s) => s.url),
+  );
+
+  const obfuscatedCookieHosts = new Set();
+  for (const ev of events) {
+    if (ev?.kind === 'audit' && ev.code === 'CookieIssue') {
+      const cName = ev.details?.cookieName || '';
+      const cDom = String(ev.details?.cookieDomain || '').replace(/^\./, '').toLowerCase();
+      if (cDom && OBFUSCATED_COOKIE_NAME_RE.test(cName)) {
+        obfuscatedCookieHosts.add(cDom);
+      }
+    }
+  }
+
+  const exfilDomains = new Set();
+  for (const ex of idExfiltration || []) {
+    if (OBFUSCATED_COOKIE_NAME_RE.test(ex.sourceKey || '')) {
+      for (const dom of ex.domains || []) exfilDomains.add(dom);
+    }
+  }
+
+  const hostStats = new Map();
+  for (const req of requests) {
+    if (!req?.isThirdParty || !/^https?:\/\//i.test(req.url || '')) continue;
+    const host = getHostname(req.url);
+    if (!host) continue;
+    const regDomain = getRegistrableDomain(host) || host;
+    if (regDomain === pageReg || MAJOR_BENIGN_REG_DOMAINS.has(regDomain)) continue;
+
+    let entry = hostStats.get(host);
+    if (!entry) {
+      entry = {
+        host,
+        regDomain,
+        requestCount: 0,
+        blockedCount: 0,
+        samplePath: '',
+        publisherPathPattern: '',
+        obfCookie: obfuscatedCookieHosts.has(regDomain) || obfuscatedCookieHosts.has(host),
+        obfInitiator: false,
+      };
+      hostStats.set(host, entry);
+    }
+    entry.requestCount += 1;
+    if (isBlockedByClient(req)) entry.blockedCount += 1;
+
+    try {
+      const u = new URL(req.url);
+      if (!entry.samplePath && u.pathname) entry.samplePath = truncateString(u.pathname, 140);
+      const lowerPath = u.pathname.toLowerCase();
+      if (!entry.publisherPathPattern && pageReg) {
+        const markers = [pageHost, pageReg].filter(Boolean);
+        for (const m of markers) {
+          const idx = lowerPath.indexOf(m);
+          if (idx > 0) {
+            const prefix = u.pathname.slice(0, idx + m.length);
+            entry.publisherPathPattern = `${prefix}/`;
+            break;
+          }
+        }
+      }
+    } catch {}
+
+    const mergedHeaders = { ...(req.responseHeaders || {}), ...(req.responseHeadersExtra || {}) };
+    for (const c of parseSetCookieEntries(mergedHeaders)) {
+      if (OBFUSCATED_COOKIE_NAME_RE.test(c.name)) {
+        entry.obfCookie = true;
+        break;
+      }
+    }
+
+    const initUrl = extractCallerScriptFromStack(req.initiator?.stack) || req.initiator?.url || '';
+    if ((initUrl && obfuscatedScriptUrls.has(initUrl)) || req.initiator?.type === 'script' && !initUrl) {
+      entry.obfInitiator = true;
+    }
+  }
+
+  const suspects = [];
+  for (const entry of hostStats.values()) {
+    const signals = [];
+    let score = 0;
+
+    const regParts = entry.regDomain.split('.');
+    const regLabel = regParts[0] || '';
+    const tld = regParts[regParts.length - 1] || '';
+    const labels = entry.host.split('.').slice(0, -1);
+
+    const hasHighEntropy = labels.some((lbl) => {
+      if (lbl.length < 10) return false;
+      const ent = shannonEntropy(lbl.toLowerCase());
+      const consonants = (lbl.match(/[bcdfghjklmnpqrstvwxz]/gi) || []).length;
+      const vowels = (lbl.match(/[aeiouy]/gi) || []).length;
+      return (
+        ent >= 3.6 ||
+        /[bcdfghjklmnpqrstvwxz]{5,}/i.test(lbl) ||
+        (lbl.length >= 12 && consonants > 0 && vowels / lbl.length < 0.22)
+      );
+    });
+    if (hasHighEntropy) {
+      signals.push('high_entropy_label');
+      score += 30;
+    }
+
+    if (regLabel.length >= 14 && !regLabel.includes('-')) {
+      signals.push('long_random_domain');
+      score += 15;
+    }
+
+    if (/^\d+\./.test(entry.host)) {
+      signals.push('numeric_subdomain');
+      score += 20;
+    }
+
+    if (EPHEMERAL_TLDS.has(tld)) {
+      signals.push('ephemeral_tld');
+      score += 15;
+    }
+
+    if (entry.publisherPathPattern) {
+      signals.push('publisher_host_in_path');
+      score += 30;
+    }
+
+    if (entry.obfCookie) {
+      signals.push('obfuscated_cookie_name');
+      score += 25;
+    }
+
+    if (entry.obfInitiator) {
+      signals.push('obfuscated_or_eval_initiator');
+      score += 25;
+    }
+
+    if (exfilDomains.has(entry.host)) {
+      signals.push('id_exfiltration_source');
+      score += 25;
+    }
+
+    if (score >= 40) {
+      suspects.push({
+        host: entry.host,
+        registrableDomain: entry.regDomain,
+        score: Math.min(100, score),
+        signals,
+        requestCount: entry.requestCount,
+        blockedCount: entry.blockedCount,
+        samplePath: entry.samplePath,
+        publisherPathPattern: entry.publisherPathPattern,
+      });
+    }
+  }
+
+  return suspects.sort((a, b) => b.score - a.score || b.requestCount - a.requestCount).slice(0, 40);
+}
+
 /**
- * Compute comprehensive fingerprinting, tracking, CNAME cloaking, exfiltration, and audit intelligence.
- * @param {{ session?: object, requests?: object[], events?: object[], latestSnapshot?: object | null }} params
+ * Compute comprehensive fingerprinting, tracking, CNAME cloaking, DGA/rotating domain, unpacking, exfiltration, and audit intelligence.
+ * @param {{ session?: object, requests?: object[], scripts?: object[], events?: object[], latestSnapshot?: object | null }} params
  */
 export function analyzePrivacyAndTracking({
   session = null,
   requests = [],
+  scripts = [],
   events = [],
   latestSnapshot = null,
 } = {}) {
   const trackingElements = latestSnapshot?.overlays?.trackingElements || {};
+  const idExfiltration = buildIdExfiltrationReport(requests, latestSnapshot);
   return {
     fingerprinting: buildFingerprintingReport(events),
     writeAttribution: buildWriteAttributionReport(events),
@@ -781,10 +1058,12 @@ export function analyzePrivacyAndTracking({
     cnameAndInfra: buildCnameAndInfraReport(session, requests),
     redirectChains: buildRedirectChainsReport(requests),
     setCookieAudit: buildSetCookieAuditReport(requests),
-    idExfiltration: buildIdExfiltrationReport(requests, latestSnapshot),
+    idExfiltration,
     trackingParams: buildTrackingParamsReport(requests),
     privacySandboxHeaders: buildPrivacySandboxHeadersReport(requests),
     audits: buildAuditsReport(events),
+    unpackedPayloads: buildUnpackedPayloadsReport(events),
+    dgaDomains: buildDgaDomainsReport(session, requests, scripts, events, idExfiltration),
     domTracking: {
       pixels: Array.isArray(trackingElements.pixels) ? trackingElements.pixels : [],
       hiddenIframes: Array.isArray(trackingElements.hiddenIframes) ? trackingElements.hiddenIframes : [],

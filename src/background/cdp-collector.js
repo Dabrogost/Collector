@@ -554,6 +554,7 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
           try {
             const hookSource = await loadTaggedMainHooksSource();
             await sendCdp(childDebuggee, 'Page.addScriptToEvaluateOnNewDocument', { source: hookSource });
+            await sendCdp(childDebuggee, 'Runtime.evaluate', { expression: hookSource }).catch(() => {});
           } catch {}
         }
       }
@@ -565,6 +566,21 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
       }
 
       onTelemetryChange?.(sessionId);
+      break;
+    }
+
+    case 'Target.detachedFromTarget': {
+      const childSessionId = params?.sessionId;
+      if (childSessionId) {
+        await addEvent({
+          sessionId,
+          kind: 'target',
+          action: 'detached',
+          childSessionId,
+          targetId: params?.targetId || '',
+          timestamp: Date.now(),
+        });
+      }
       break;
     }
 
