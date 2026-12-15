@@ -1,10 +1,23 @@
-<p align="left">
-  <img src="src/icons/icon-128.png" alt="DevTools RE & Ad-Block Collector logo" width="64" height="64">
-</p>
-
-# DevTools RE & Ad-Block Collector
-
-Chrome Manifest V3 extension that captures Chrome DevTools Protocol (CDP) network, script, child-target (OOPIF/worker), DOM/Shadow DOM, and runtime telemetry for the active tab and exports a structured per-site artifact bundle for reverse engineering and ad-block rule development.
+<div align="center">
+  <img src="src/icons/icon-128.png" alt="DevTools RE & Ad-Block Collector logo" width="80" height="80">
+  <h1>DevTools RE &amp; Ad-Block Collector</h1>
+  <p>
+    Chrome Manifest V3 extension that captures Chrome DevTools Protocol (CDP) network, script, child-target (OOPIF/worker), DOM/Shadow DOM, and runtime telemetry for the active tab and exports a structured per-site artifact bundle for reverse engineering and ad-block rule development.
+  </p>
+  <p>
+    <a href="https://github.com/Dabrogost/Collector/actions/workflows/test.yml">
+      <img src="https://img.shields.io/github/actions/workflow/status/Dabrogost/Collector/test.yml?branch=main&amp;label=CI&amp;style=flat" alt="CI Status">
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/github/license/Dabrogost/Collector?style=flat" alt="License">
+    </a>
+    <a href="https://github.com/Dabrogost/Collector/commits/main">
+      <img src="https://img.shields.io/github/last-commit/Dabrogost/Collector?style=flat" alt="Last Commit">
+    </a>
+    <img src="https://img.shields.io/badge/Chrome-Manifest%20V3-00B1D5?style=flat" alt="Chrome Manifest V3">
+    <img src="https://img.shields.io/badge/Node.js-20%2B-339933?style=flat" alt="Node.js 20+">
+  </p>
+</div>
 
 ## What It Captures
 
