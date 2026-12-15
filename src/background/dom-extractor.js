@@ -177,6 +177,7 @@ const RENDERED_HTML_EXPRESSION = `(() => {
 //# sourceURL=${INTERNAL_SOURCE_PREFIX}rendered-html.js`;
 
 const OVERLAY_SCAN_EXPRESSION = `(() => {
+  const INTERNAL_SCAN_SYM = Symbol.for('__devtools_re_collector_internal_scan__');
   const KEYWORD_RE = /(?:^|[^a-z0-9])(ad|ads|adunit|adslot|advert|advertisement|banner|sponsor|overlay|modal|backdrop|popup|popunder|interstitial|paywall|subscribe|cookie-banner|consent|gdpr|blocker)(?:[^a-z0-9]|$)/i;
   const SKIP_TAGS = new Set(['HTML', 'HEAD', 'BODY', 'SCRIPT', 'STYLE', 'LINK', 'META', 'NOSCRIPT', 'BR']);
   const MAX_SCAN = 25000;
@@ -218,14 +219,16 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
     };
   }
 
-  const htmlScroll = readScrollState(document.documentElement);
-  const bodyScroll = readScrollState(document.body);
-  const isOverflowLocked = (s) => Boolean(s && (s.overflow === 'hidden' || s.overflowY === 'hidden' || s.position === 'fixed'));
-  const scrollLock = {
-    locked: isOverflowLocked(htmlScroll) || isOverflowLocked(bodyScroll),
-    html: htmlScroll,
-    body: bodyScroll,
-  };
+  globalThis[INTERNAL_SCAN_SYM] = true;
+  try {
+    const htmlScroll = readScrollState(document.documentElement);
+    const bodyScroll = readScrollState(document.body);
+    const isOverflowLocked = (s) => Boolean(s && (s.overflow === 'hidden' || s.overflowY === 'hidden' || s.position === 'fixed'));
+    const scrollLock = {
+      locked: isOverflowLocked(htmlScroll) || isOverflowLocked(bodyScroll),
+      html: htmlScroll,
+      body: bodyScroll,
+    };
 
   function buildSelector(el) {
     if (!el || el.nodeType !== 1) return '';
@@ -309,8 +312,10 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
 
   const elements = collectElements();
   const matches = [];
+  const trackingPixels = [];
+  const hiddenIframes = [];
 
-  for (let i = 0; i < elements.length && matches.length < MAX_RAW_MATCHES; i += 1) {
+  for (let i = 0; i < elements.length; i += 1) {
     const el = elements[i];
     const tag = el.tagName || '';
     if (SKIP_TAGS.has(tag)) continue;
@@ -324,6 +329,51 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
     const opacity = Number.parseFloat(cs.opacity ?? '1');
 
     const rect = el.getBoundingClientRect();
+    let inShadowDom = false;
+    try {
+      inShadowDom = typeof globalThis.ShadowRoot === 'function' && el.getRootNode() instanceof globalThis.ShadowRoot;
+    } catch {}
+
+    if (tag === 'IMG' && trackingPixels.length < 150) {
+      const imgSrc = el.getAttribute('src') || el.currentSrc || '';
+      if (imgSrc.startsWith('http://') || imgSrc.startsWith('https://')) {
+        const tinyRendered = rect.width >= 1 && rect.width <= 2 && rect.height >= 1 && rect.height <= 2;
+        const tinyNatural =
+          Boolean(el.complete) &&
+          el.naturalWidth >= 1 &&
+          el.naturalWidth <= 2 &&
+          el.naturalHeight >= 1 &&
+          el.naturalHeight <= 2;
+        if (tinyRendered || tinyNatural) {
+          trackingPixels.push({
+            src: trunc(imgSrc, 400),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+            naturalWidth: el.naturalWidth ?? null,
+            naturalHeight: el.naturalHeight ?? null,
+            inShadowDom,
+          });
+        }
+      }
+    } else if (tag === 'IFRAME' && hiddenIframes.length < 100) {
+      const frameSrc = el.getAttribute('src') || '';
+      if (
+        frameSrc &&
+        (display === 'none' || visibility === 'hidden' || opacity === 0 || (rect.width <= 2 && rect.height <= 2))
+      ) {
+        hiddenIframes.push({
+          src: trunc(frameSrc, 400),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          display,
+          visibility,
+          inShadowDom,
+        });
+      }
+    }
+
+    if (matches.length >= MAX_RAW_MATCHES) continue;
+
     const ix = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
     const iy = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
     const clampedArea = ix * iy;
@@ -365,11 +415,6 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
 
     if (reasons.length === 0) continue;
 
-    let inShadowDom = false;
-    try {
-      inShadowDom = typeof globalThis.ShadowRoot === 'function' && el.getRootNode() instanceof globalThis.ShadowRoot;
-    } catch {}
-
     matches.push({
       _score: scoreMatch(reasons, viewportCoverageRatio),
       tag: tag.toLowerCase(),
@@ -398,6 +443,19 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
     });
   }
 
+  const preconnects = [];
+  try {
+    const linkEls = document.querySelectorAll('link[rel*="preconnect"], link[rel*="dns-prefetch"]');
+    const cap = Math.min(linkEls.length, 100);
+    for (let i = 0; i < cap; i += 1) {
+      const l = linkEls[i];
+      preconnects.push({
+        rel: trunc(l.getAttribute('rel') || '', 60),
+        href: trunc(l.getAttribute('href') || '', 300),
+      });
+    }
+  } catch {}
+
   matches.sort((a, b) => b._score - a._score);
   const topCandidates = matches.slice(0, MAX_RETURNED).map(({ _score, ...rest }) => rest);
 
@@ -408,7 +466,15 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
     viewport: { width: vw, height: vh },
     scrollLock,
     candidates: topCandidates,
+    trackingElements: {
+      pixels: trackingPixels,
+      hiddenIframes,
+      preconnects,
+    },
   };
+  } finally {
+    globalThis[INTERNAL_SCAN_SYM] = false;
+  }
 })()
 //# sourceURL=${INTERNAL_SOURCE_PREFIX}overlay-scan.js`;
 
@@ -701,6 +767,214 @@ const DRAIN_HOOKS_EXPRESSION = `(() => {
 })()
 //# sourceURL=${INTERNAL_SOURCE_PREFIX}drain-hooks.js`;
 
+const ADTECH_DUMP_EXPRESSION = `(async () => {
+  const MARKERS = [
+    '__benjiAdShieldBfa', '__benjiAdblockTimings', 'admiral', 'blockAdBlock',
+    'fuckAdBlock', 'adBlockDetected', 'adshield', 'pbjs', 'googletag', 'apstag',
+    '__tcfapi', '__uspapi', '__gpp', 'fbq', 'gtag', 'dataLayer', 'ga', 'ttq',
+    '_qevents', 'lintrk', 'obApi', '_taboola', 'criteo_q', 'twq', 'snaptr',
+    'rdt', 'pintrk', 'hj', 'FS', 'clarity', 'mixpanel', 'amplitude', 'posthog',
+    'Sentry', '__SENTRY__', 'DD_RUM', 'newrelic'
+  ];
+
+  function trunc(val, max = 300) {
+    const s = String(val ?? '');
+    return s.length <= max ? s : s.slice(0, max - 1) + '…';
+  }
+
+  function callWithTimeout(fn, timeoutMs = 350) {
+    return new Promise((resolve) => {
+      let done = false;
+      const timer = globalThis.setTimeout(() => {
+        if (!done) {
+          done = true;
+          resolve(null);
+        }
+      }, timeoutMs);
+      try {
+        fn((data, ok) => {
+          globalThis.clearTimeout(timer);
+          if (!done) {
+            done = true;
+            resolve(ok === false ? null : (data ?? null));
+          }
+        });
+      } catch {
+        globalThis.clearTimeout(timer);
+        if (!done) {
+          done = true;
+          resolve(null);
+        }
+      }
+    });
+  }
+
+  async function collect() {
+    const detectedTrackers = [];
+    for (let i = 0; i < MARKERS.length; i += 1) {
+      const name = MARKERS[i];
+      try {
+        const val = globalThis[name];
+        if (val !== undefined && val !== null) {
+          detectedTrackers.push({ name, type: typeof val });
+        }
+      } catch {}
+    }
+
+    let prebid = null;
+    try {
+      const pb = globalThis.pbjs;
+      if (pb && typeof pb === 'object') {
+        const adUnitsRaw = Array.isArray(pb.adUnits) ? pb.adUnits : [];
+        const adUnits = adUnitsRaw.slice(0, 30).map((u) => ({
+          code: trunc(u?.code || '', 100),
+          bidders: Array.isArray(u?.bids)
+            ? Array.from(new Set(u.bids.map((b) => b?.bidder).filter(Boolean))).slice(0, 20)
+            : [],
+        }));
+        const allBidders = new Set();
+        for (let i = 0; i < adUnits.length; i += 1) {
+          for (let j = 0; j < adUnits[i].bidders.length; j += 1) allBidders.add(adUnits[i].bidders[j]);
+        }
+        let bidResponseCount = 0;
+        if (typeof pb.getBidResponses === 'function') {
+          try {
+            const respObj = pb.getBidResponses();
+            if (respObj && typeof respObj === 'object') {
+              for (const slot of Object.values(respObj)) {
+                if (Array.isArray(slot?.bids)) bidResponseCount += slot.bids.length;
+              }
+            }
+          } catch {}
+        }
+        let userIds = [];
+        if (typeof pb.getUserIdsAsEids === 'function') {
+          try {
+            const eids = pb.getUserIdsAsEids() || [];
+            userIds = eids.slice(0, 20).map((e) => trunc(e?.source || '', 80)).filter(Boolean);
+          } catch {}
+        } else if (typeof pb.getUserIds === 'function') {
+          try {
+            userIds = Object.keys(pb.getUserIds() || {}).slice(0, 20);
+          } catch {}
+        }
+        let userSyncConfig = null;
+        if (typeof pb.getConfig === 'function') {
+          try {
+            const us = pb.getConfig('userSync');
+            if (us && typeof us === 'object') {
+              userSyncConfig = {
+                syncEnabled: Boolean(us.syncEnabled),
+                userIdsCount: Array.isArray(us.userIds) ? us.userIds.length : 0,
+                userIdModules: Array.isArray(us.userIds)
+                  ? us.userIds.slice(0, 15).map((u) => trunc(u?.name || '', 60)).filter(Boolean)
+                  : [],
+              };
+            }
+          } catch {}
+        }
+        prebid = {
+          version: trunc(pb.version || '', 60),
+          installedModules: Array.isArray(pb.installedModules) ? pb.installedModules.slice(0, 60) : [],
+          adUnitCount: adUnitsRaw.length,
+          adUnits,
+          bidders: Array.from(allBidders),
+          bidResponseCount,
+          userIds,
+          userSyncConfig,
+        };
+      }
+    } catch {}
+
+    let googletagSummary = null;
+    try {
+      const gt = globalThis.googletag;
+      if (gt && typeof gt === 'object' && typeof gt.pubads === 'function') {
+        const pubads = gt.pubads();
+        const rawSlots = typeof pubads?.getSlots === 'function' ? (pubads.getSlots() || []) : [];
+        const slots = rawSlots.slice(0, 30).map((s) => ({
+          adUnitPath: trunc(typeof s.getAdUnitPath === 'function' ? s.getAdUnitPath() : '', 180),
+          elementId: trunc(typeof s.getSlotElementId === 'function' ? s.getSlotElementId() : '', 100),
+          targetingKeys: typeof s.getTargetingKeys === 'function' ? (s.getTargetingKeys() || []).slice(0, 20) : [],
+          sizes: typeof s.getSizes === 'function'
+            ? (s.getSizes() || []).slice(0, 10).map((sz) =>
+                typeof sz === 'string' ? sz : (sz?.getWidth ? sz.getWidth() + 'x' + sz.getHeight() : String(sz)),
+              )
+            : [],
+        }));
+        const pageTargetingKeys = typeof pubads?.getTargetingKeys === 'function'
+          ? (pubads.getTargetingKeys() || []).slice(0, 30)
+          : [];
+        googletagSummary = {
+          apiReady: Boolean(gt.apiReady),
+          slotCount: rawSlots.length,
+          slots,
+          pageTargetingKeys,
+        };
+      }
+    } catch {}
+
+    let apstagSummary = null;
+    try {
+      const ap = globalThis.apstag;
+      if (ap && typeof ap === 'object') {
+        apstagSummary = {
+          present: true,
+          targetingKeys: Array.isArray(ap.targetingKeys) ? ap.targetingKeys.slice(0, 20) : [],
+        };
+      }
+    } catch {}
+
+    const consent = {};
+    if (typeof globalThis.__tcfapi === 'function') {
+      const tcf = await callWithTimeout((cb) => globalThis.__tcfapi('getTCData', 2, cb), 350);
+      consent.tcf = tcf && typeof tcf === 'object'
+        ? {
+            cmpId: tcf.cmpId ?? null,
+            cmpStatus: tcf.cmpStatus || '',
+            gdprApplies: Boolean(tcf.gdprApplies),
+            tcString: trunc(tcf.tcString || '', 240),
+            vendorConsentCount: tcf.vendor?.consents ? Object.values(tcf.vendor.consents).filter(Boolean).length : 0,
+            vendorLegitIntCount: tcf.vendor?.legitimateInterests
+              ? Object.values(tcf.vendor.legitimateInterests).filter(Boolean).length
+              : 0,
+          }
+        : { present: true };
+    }
+    if (typeof globalThis.__uspapi === 'function') {
+      const usp = await callWithTimeout((cb) => globalThis.__uspapi('getUSPData', 1, cb), 350);
+      consent.usp = usp && typeof usp === 'object'
+        ? { uspString: trunc(usp.uspString || '', 60) }
+        : { present: true };
+    }
+    if (typeof globalThis.__gpp === 'function') {
+      const gpp = await callWithTimeout((cb) => globalThis.__gpp('ping', cb), 350);
+      consent.gpp = gpp && typeof gpp === 'object'
+        ? {
+            cmpId: gpp.cmpId ?? null,
+            gppVersion: gpp.gppVersion || '',
+            applicableSections: Array.isArray(gpp.applicableSections) ? gpp.applicableSections.slice(0, 15) : [],
+            gppString: trunc(gpp.gppString || '', 240),
+          }
+        : { present: true };
+    }
+
+    return {
+      detectedTrackers,
+      prebid,
+      googletag: googletagSummary,
+      apstag: apstagSummary,
+      consent: Object.keys(consent).length > 0 ? consent : null,
+    };
+  }
+
+  return Promise.race([
+    collect(),
+    new Promise((resolve) => globalThis.setTimeout(() => resolve({ timedOut: true, detectedTrackers: [] }), 1500)),
+  ]);
+})()
+//# sourceURL=${INTERNAL_SOURCE_PREFIX}adtech-dump.js`;
+
 async function evalValue(tabId, expression, fallback = null, { awaitPromise = false } = {}) {
   try {
     const res = await sendCdp(tabId, 'Runtime.evaluate', {
@@ -991,6 +1265,19 @@ export async function captureDomAndRuntimeSnapshot({ tabId, sessionId, trigger =
     ...webStorage,
   };
 
+  const adtech = await evalValue(
+    tabId,
+    ADTECH_DUMP_EXPRESSION,
+    {
+      detectedTrackers: [],
+      prebid: null,
+      googletag: null,
+      apstag: null,
+      consent: null,
+    },
+    { awaitPromise: true },
+  );
+
   let screenshot = null;
   if (options?.captureScreenshot !== false) {
     screenshot = await captureViewportScreenshot(tabId);
@@ -1031,6 +1318,7 @@ export async function captureDomAndRuntimeSnapshot({ tabId, sessionId, trigger =
     overlays,
     globals,
     storage,
+    adtech,
     screenshotHash: screenshot?.hash || null,
     screenshotExt: screenshot?.ext || null,
     screenshotSize: screenshot?.size || null,

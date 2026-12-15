@@ -1,25 +1,64 @@
 (() => {
   const HOOK_SYMBOL = Symbol.for('__devtools_re_collector_hooks_v1__');
   const INTERNAL_SYM = Symbol.for('__devtools_re_collector_internal__');
+  const INTERNAL_SCAN_SYM = Symbol.for('__devtools_re_collector_internal_scan__');
   try {
     if (globalThis.frameElement && globalThis.frameElement[INTERNAL_SYM]) return;
   } catch {}
   if (globalThis[HOOK_SYMBOL]) return;
 
-  const MAX_BUFFER = 4000;
+  const MAX_BUFFER = 8000;
   const MAX_STR = 1000;
   const OVERLAY_KEYWORD_RE =
     /(?:^|[^a-z0-9])(ad|ads|adunit|adslot|advert|advertisement|banner|sponsor|modal|backdrop|popup|popunder|interstitial|paywall|consent|gdpr|dialog)(?:[^a-z0-9]|$)/i;
+  const BAIT_ELEMENT_RE =
+    /(?:^|[^a-z0-9])(adsbox|ad-banner|ad_banner|adbanner|pub_300x250|pub_728x90|textad|text-ad|text_ad|adsense|ad-unit|adunit|ad-slot|adslot|ad-container|sponsored|carbonads|adsbygoogle|doubleclick|bait)(?:[^a-z0-9]|$)/i;
+  const CLASSIC_BAIT_ELEMENT_RE =
+    /(?:^|[^a-z0-9])(adsbox|ad-banner|ad_banner|adbanner|pub_300x250|pub_728x90|textad|text-ad|text_ad|bait)(?:[^a-z0-9]|$)/i;
+  const BAIT_HIDDEN_STYLE_RE =
+    /display\s*:\s*none|visibility\s*:\s*hidden|width\s*:\s*1px|height\s*:\s*1px|left\s*:\s*-\d+|top\s*:\s*-\d+/i;
+  const PIXEL_URL_RE = /(?:pixel|beacon|track|collect|impression|adview|sync|px\.gif|1x1)/i;
   const TIMER_KEYWORD_RE = /(?:ad|block|detect|bait|overlay|modal|paywall|check)/i;
   const DECORATIVE_TAGS = new Set(['img', 'svg', 'path', 'use', 'g', 'span', 'yt-icon']);
 
   const buffer = [];
   const timerDedupe = new Map();
+  const eventDedupe = new Map();
   let dropped = 0;
 
   function trunc(val, max = MAX_STR) {
     const s = typeof val === 'string' ? val : String(val ?? '');
     return s.length <= max ? s : s.slice(0, max - 1) + '…';
+  }
+
+  function allowDedupe(key, maxCount = 5) {
+    const count = eventDedupe.get(key) || 0;
+    if (count >= maxCount) return false;
+    eventDedupe.set(key, count + 1);
+    return true;
+  }
+
+  function isInternalCall(stack) {
+    if (globalThis[INTERNAL_SCAN_SYM]) return true;
+    for (let i = 0; i < stack.length; i += 1) {
+      const line = stack[i];
+      if (line.includes('__devtools_re_collector_internal__/') && !line.includes('main-hooks.js')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function previewValue(val, maxLen = 200) {
+    if (val === undefined) return 'undefined';
+    if (val === null) return 'null';
+    if (typeof val === 'string') return trunc(val, maxLen);
+    if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+    try {
+      return trunc(JSON.stringify(val), maxLen);
+    } catch {
+      return trunc(Object.prototype.toString.call(val), maxLen);
+    }
   }
 
   function pushEvent(kind, type, data) {
@@ -38,8 +77,14 @@
   function captureCallerStack(skipLines = 2) {
     try {
       const stack = new Error().stack || '';
-      const lines = stack.split('\n').slice(skipLines, skipLines + 10);
-      return lines.map((l) => trunc(l.trim(), 240));
+      const rawLines = stack.split('\n').slice(skipLines);
+      const filtered = [];
+      for (let i = 0; i < rawLines.length && filtered.length < 10; i += 1) {
+        const trimmed = rawLines[i].trim();
+        if (!trimmed || trimmed.includes('__devtools_re_collector_internal__/main-hooks.js')) continue;
+        filtered.push(trunc(trimmed, 240));
+      }
+      return filtered;
     } catch {
       return [];
     }
@@ -85,6 +130,23 @@
           textPreview: tag === 'script' ? trunc((node.textContent || '').trim(), 240) : undefined,
           overlayLike: isOverlayLike,
         });
+      }
+
+      if (
+        (CLASSIC_BAIT_ELEMENT_RE.test(id) || CLASSIC_BAIT_ELEMENT_RE.test(className)) ||
+        ((BAIT_ELEMENT_RE.test(id) || BAIT_ELEMENT_RE.test(className)) && BAIT_HIDDEN_STYLE_RE.test(styleAttr))
+      ) {
+        const baitKey = `dom_bait:${tag}:${id || className.slice(0, 60)}`;
+        if (allowDedupe(baitKey, 5)) {
+          pushEvent('hook', 'bait_probe', {
+            api: 'dom_bait_insert',
+            tag,
+            id: trunc(id, 120),
+            className: trunc(className, 200),
+            inlineStyle: trunc(styleAttr, 200),
+            stack: captureCallerStack(3),
+          });
+        }
       }
     };
 
@@ -364,5 +426,353 @@
         return Reflect.apply(target, thisArg, argArray);
       },
     });
+  }
+
+  function wrapMethodHook(proto, prop, hookType, apiLabel, maxCount, buildDataFn) {
+    try {
+      if (!proto || typeof proto[prop] !== 'function') return;
+      const orig = proto[prop];
+      proto[prop] = new Proxy(orig, {
+        apply(target, thisArg, argArray) {
+          try {
+            const stack = captureCallerStack(2);
+            if (!isInternalCall(stack)) {
+              const info = buildDataFn ? buildDataFn(thisArg, argArray, stack) : {};
+              if (info !== false) {
+                const dedupeTag = info?.dedupeKey || stack[0] || '';
+                if (allowDedupe(`${hookType}:${apiLabel}:${dedupeTag}`, maxCount)) {
+                  const data = { api: apiLabel, stack };
+                  if (info && typeof info === 'object') {
+                    for (const [k, v] of Object.entries(info)) {
+                      if (k !== 'dedupeKey') data[k] = v;
+                    }
+                  }
+                  pushEvent('hook', hookType, data);
+                }
+              }
+            }
+          } catch {}
+          return Reflect.apply(target, thisArg, argArray);
+        },
+      });
+    } catch {}
+  }
+
+  // 10. Fingerprinting & Privacy Sandbox hooks
+  wrapMethodHook(globalThis.HTMLCanvasElement?.prototype, 'toDataURL', 'fp_canvas', 'canvas.toDataURL', 5);
+  wrapMethodHook(globalThis.HTMLCanvasElement?.prototype, 'toBlob', 'fp_canvas', 'canvas.toBlob', 5);
+  wrapMethodHook(globalThis.CanvasRenderingContext2D?.prototype, 'getImageData', 'fp_canvas', 'ctx2d.getImageData', 3);
+
+  const WEBGL_FP_PARAMS = {
+    37445: 'UNMASKED_VENDOR_WEBGL',
+    37446: 'UNMASKED_RENDERER_WEBGL',
+    7936: 'VENDOR',
+    7937: 'RENDERER',
+    7938: 'VERSION',
+    35724: 'SHADING_LANGUAGE_VERSION',
+  };
+  for (const [glProto, glName] of [
+    [globalThis.WebGLRenderingContext?.prototype, 'webgl'],
+    [globalThis.WebGL2RenderingContext?.prototype, 'webgl2'],
+  ]) {
+    wrapMethodHook(glProto, 'getParameter', 'fp_webgl', `${glName}.getParameter`, 5, (_, args, stack) => {
+      const pname = Number(args[0]);
+      const paramName = WEBGL_FP_PARAMS[pname];
+      if (!paramName) return false;
+      return {
+        paramName,
+        detail: paramName,
+        dedupeKey: `${pname}:${stack[0] || ''}`,
+      };
+    });
+    wrapMethodHook(glProto, 'getSupportedExtensions', 'fp_webgl', `${glName}.getSupportedExtensions`, 3);
+    wrapMethodHook(glProto, 'readPixels', 'fp_webgl', `${glName}.readPixels`, 3);
+  }
+
+  wrapMethodHook(globalThis.OfflineAudioContext?.prototype, 'startRendering', 'fp_audio', 'OfflineAudioContext.startRendering', 3);
+  wrapMethodHook(globalThis.AnalyserNode?.prototype, 'getFloatFrequencyData', 'fp_audio', 'AnalyserNode.getFloatFrequencyData', 3);
+
+  if (typeof globalThis.RTCPeerConnection === 'function') {
+    try {
+      const OrigRTC = globalThis.RTCPeerConnection;
+      globalThis.RTCPeerConnection = new Proxy(OrigRTC, {
+        construct(target, argArray, newTarget) {
+          try {
+            const stack = captureCallerStack(2);
+            if (!isInternalCall(stack) && allowDedupe(`fp_webrtc:${stack[0] || ''}`, 5)) {
+              const cfg = argArray[0];
+              const iceUrls = [];
+              if (cfg && Array.isArray(cfg.iceServers)) {
+                for (let i = 0; i < cfg.iceServers.length && iceUrls.length < 10; i += 1) {
+                  const urls = cfg.iceServers[i]?.urls;
+                  if (Array.isArray(urls)) {
+                    for (let j = 0; j < urls.length && iceUrls.length < 10; j += 1) iceUrls.push(trunc(urls[j], 160));
+                  } else if (typeof urls === 'string') {
+                    iceUrls.push(trunc(urls, 160));
+                  }
+                }
+              }
+              pushEvent('hook', 'fp_webrtc', {
+                api: 'RTCPeerConnection',
+                detail: iceUrls.join(', '),
+                iceServers: iceUrls,
+                stack,
+              });
+            }
+          } catch {}
+          return Reflect.construct(target, argArray, newTarget);
+        },
+      });
+    } catch {}
+  }
+
+  wrapMethodHook(globalThis.Navigator?.prototype, 'getBattery', 'fp_hardware', 'navigator.getBattery', 5);
+  wrapMethodHook(globalThis.MediaDevices?.prototype, 'enumerateDevices', 'fp_hardware', 'mediaDevices.enumerateDevices', 5);
+  wrapMethodHook(
+    globalThis.NavigatorUAData?.prototype,
+    'getHighEntropyValues',
+    'fp_hardware',
+    'userAgentData.getHighEntropyValues',
+    5,
+    (_, args, stack) => ({
+      detail: Array.isArray(args[0]) ? trunc(args[0].join(','), 200) : '',
+      dedupeKey: stack[0] || '',
+    }),
+  );
+  wrapMethodHook(globalThis.FontFaceSet?.prototype, 'check', 'fp_fonts', 'fonts.check', 5, (_, args, stack) => ({
+    detail: trunc(args[0] ?? '', 120),
+    dedupeKey: `${args[0] || ''}:${stack[0] || ''}`,
+  }));
+
+  wrapMethodHook(globalThis.Document?.prototype, 'browsingTopics', 'ps_topics', 'document.browsingTopics', 5);
+  wrapMethodHook(globalThis.Navigator?.prototype, 'runAdAuction', 'ps_fledge', 'navigator.runAdAuction', 5);
+  wrapMethodHook(globalThis.Navigator?.prototype, 'joinAdInterestGroup', 'ps_fledge', 'navigator.joinAdInterestGroup', 5, (_, args, stack) => ({
+    detail: trunc(args[0]?.owner || args[0]?.name || '', 160),
+    dedupeKey: `${args[0]?.owner || ''}:${stack[0] || ''}`,
+  }));
+
+  // 11. Cookie, Storage, Beacon & Cross-Context Attribution hooks
+  try {
+    const cookieDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie');
+    if (cookieDesc && typeof cookieDesc.set === 'function' && cookieDesc.configurable) {
+      Object.defineProperty(Document.prototype, 'cookie', {
+        configurable: true,
+        enumerable: cookieDesc.enumerable,
+        get() {
+          return cookieDesc.get.call(this);
+        },
+        set(val) {
+          try {
+            const stack = captureCallerStack(2);
+            if (!isInternalCall(stack)) {
+              const raw = String(val ?? '');
+              const parts = raw.split(';');
+              const first = parts[0] || '';
+              const eqIdx = first.indexOf('=');
+              const name = (eqIdx === -1 ? first : first.slice(0, eqIdx)).trim();
+              const valueRaw = eqIdx === -1 ? '' : first.slice(eqIdx + 1).trim();
+              let sameSite = '';
+              for (let i = 1; i < parts.length; i += 1) {
+                const p = parts[i].trim().toLowerCase();
+                if (p.startsWith('samesite=')) sameSite = p.slice(9);
+              }
+              if (name && allowDedupe(`cookie_write:${name}:${stack[0] || ''}`, 5)) {
+                pushEvent('hook', 'cookie_write', {
+                  name: trunc(name, 120),
+                  valuePreview: trunc(valueRaw, 120),
+                  sameSite,
+                  stack,
+                });
+              }
+            }
+          } catch {}
+          return cookieDesc.set.call(this, val);
+        },
+      });
+    }
+  } catch {}
+
+  if (globalThis.Storage?.prototype?.setItem) {
+    try {
+      const origSetItem = globalThis.Storage.prototype.setItem;
+      globalThis.Storage.prototype.setItem = new Proxy(origSetItem, {
+        apply(target, thisArg, argArray) {
+          try {
+            const stack = captureCallerStack(2);
+            if (!isInternalCall(stack)) {
+              let area = 'storage';
+              try {
+                if (thisArg === globalThis.localStorage) area = 'localStorage';
+                else if (thisArg === globalThis.sessionStorage) area = 'sessionStorage';
+              } catch {}
+              const key = String(argArray[0] ?? '');
+              const val = String(argArray[1] ?? '');
+              if (allowDedupe(`storage_write:${area}:${key}:${stack[0] || ''}`, 5)) {
+                pushEvent('hook', 'storage_write', {
+                  area,
+                  key: trunc(key, 160),
+                  valueLength: val.length,
+                  valuePreview: trunc(val, 160),
+                  stack,
+                });
+              }
+            }
+          } catch {}
+          return Reflect.apply(target, thisArg, argArray);
+        },
+      });
+    } catch {}
+  }
+
+  if (globalThis.Navigator?.prototype?.sendBeacon) {
+    try {
+      const origSendBeacon = globalThis.Navigator.prototype.sendBeacon;
+      globalThis.Navigator.prototype.sendBeacon = new Proxy(origSendBeacon, {
+        apply(target, thisArg, argArray) {
+          try {
+            const stack = captureCallerStack(2);
+            if (!isInternalCall(stack)) {
+              const url = String(argArray[0] ?? '');
+              const data = argArray[1];
+              const urlPrefix = url.split('?')[0].slice(0, 120);
+              if (allowDedupe(`send_beacon:${urlPrefix}:${stack[0] || ''}`, 10)) {
+                let dataType = data === undefined || data === null ? 'empty' : typeof data;
+                let dataSize = null;
+                let dataPreview = '';
+                if (typeof data === 'string') {
+                  dataSize = data.length;
+                  dataPreview = trunc(data, 240);
+                } else if (data && typeof data === 'object') {
+                  dataType = data.constructor?.name || 'object';
+                  if (typeof data.size === 'number') dataSize = data.size;
+                  else if (typeof data.byteLength === 'number') dataSize = data.byteLength;
+                  if (typeof globalThis.URLSearchParams === 'function' && data instanceof globalThis.URLSearchParams) {
+                    dataPreview = trunc(data.toString(), 240);
+                  } else if (typeof globalThis.FormData === 'function' && data instanceof globalThis.FormData) {
+                    const keys = [];
+                    data.forEach((_, k) => { if (keys.length < 20) keys.push(k); });
+                    dataPreview = trunc(`FormData keys: ${keys.join(', ')}`, 240);
+                  }
+                }
+                pushEvent('hook', 'send_beacon', {
+                  url: trunc(url, MAX_STR),
+                  dataType,
+                  dataSize,
+                  dataPreview,
+                  stack,
+                });
+              }
+            }
+          } catch {}
+          return Reflect.apply(target, thisArg, argArray);
+        },
+      });
+    } catch {}
+  }
+
+  try {
+    const imgSrcDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+    if (imgSrcDesc && typeof imgSrcDesc.set === 'function' && imgSrcDesc.configurable) {
+      Object.defineProperty(HTMLImageElement.prototype, 'src', {
+        configurable: true,
+        enumerable: imgSrcDesc.enumerable,
+        get() {
+          return imgSrcDesc.get.call(this);
+        },
+        set(val) {
+          try {
+            const url = String(val ?? '');
+            if (/^https?:\/\//i.test(url) && (!this.isConnected || PIXEL_URL_RE.test(url))) {
+              const stack = captureCallerStack(2);
+              if (!isInternalCall(stack)) {
+                const sig = url.split('?')[0].slice(0, 140);
+                if (allowDedupe(`pixel_beacon:${sig}:${stack[0] || ''}`, 5)) {
+                  pushEvent('hook', 'pixel_beacon', {
+                    url: trunc(url, MAX_STR),
+                    connected: Boolean(this.isConnected),
+                    dataPreview: `${this.width || 0}x${this.height || 0}`,
+                    stack,
+                  });
+                }
+              }
+            }
+          } catch {}
+          return imgSrcDesc.set.call(this, val);
+        },
+      });
+    }
+  } catch {}
+
+  if (typeof globalThis.postMessage === 'function') {
+    try {
+      const origPostMessage = globalThis.postMessage;
+      globalThis.postMessage = new Proxy(origPostMessage, {
+        apply(target, thisArg, argArray) {
+          try {
+            const stack = captureCallerStack(2);
+            if (!isInternalCall(stack)) {
+              const targetOrigin = typeof argArray[1] === 'string' ? argArray[1] : '*';
+              if (allowDedupe(`post_message:${targetOrigin}:${stack[0] || ''}`, 5)) {
+                pushEvent('hook', 'post_message', {
+                  targetOrigin: trunc(targetOrigin, 160),
+                  dataPreview: previewValue(argArray[0], 200),
+                  stack,
+                });
+              }
+            }
+          } catch {}
+          return Reflect.apply(target, thisArg, argArray);
+        },
+      });
+    } catch {}
+  }
+
+  if (globalThis.BroadcastChannel?.prototype?.postMessage) {
+    wrapMethodHook(
+      globalThis.BroadcastChannel.prototype,
+      'postMessage',
+      'broadcast_channel',
+      'BroadcastChannel.postMessage',
+      5,
+      (self, args, stack) => {
+        const channel = trunc(self?.name || '', 120);
+        return {
+          channel,
+          dataPreview: previewValue(args[0], 200),
+          dedupeKey: `${channel}:${stack[0] || ''}`,
+        };
+      },
+    );
+  }
+
+  // 12. Anti-adblock bait element getComputedStyle probing hook
+  if (typeof globalThis.getComputedStyle === 'function') {
+    try {
+      const origGetComputedStyle = globalThis.getComputedStyle;
+      globalThis.getComputedStyle = new Proxy(origGetComputedStyle, {
+        apply(target, thisArg, argArray) {
+          try {
+            const el = argArray[0];
+            if (!globalThis[INTERNAL_SCAN_SYM] && el && el.nodeType === 1 && !el[INTERNAL_SYM]) {
+              const id = typeof el.id === 'string' ? el.id : '';
+              const className = typeof el.className === 'string' ? el.className : (el.getAttribute?.('class') || '');
+              if (BAIT_ELEMENT_RE.test(id) || BAIT_ELEMENT_RE.test(className)) {
+                const stack = captureCallerStack(2);
+                if (!isInternalCall(stack) && allowDedupe(`bait_cs:${id || className.slice(0, 60)}:${stack[0] || ''}`, 5)) {
+                  pushEvent('hook', 'bait_probe', {
+                    api: 'getComputedStyle',
+                    tag: (el.tagName || '').toLowerCase(),
+                    id: trunc(id, 120),
+                    className: trunc(className, 200),
+                    stack,
+                  });
+                }
+              }
+            }
+          } catch {}
+          return Reflect.apply(target, thisArg, argArray);
+        },
+      });
+    } catch {}
   }
 })();

@@ -1,0 +1,286 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  extractCallerScriptFromStack,
+  parseSetCookieEntries,
+  analyzePrivacyAndTracking,
+} from '../src/shared/privacy-intel.js';
+
+describe('privacy-intel.js', () => {
+  it('extracts top real page script from stack lines skipping internal and extension wrappers', () => {
+    const stack = [
+      'Error',
+      '    at Object.apply (__devtools_re_collector_internal__/main-hooks.js:120:15)',
+      '    at HTMLCanvasElement.wrap (chrome-extension://abcdef/content.js:42:9)',
+      '    at collectFp (https://cdn.example.com/fp.js:310:22)',
+      '    at boot (https://site.example.com/app.js:12:3)',
+    ];
+    assert.equal(extractCallerScriptFromStack(stack), 'https://cdn.example.com/fp.js');
+    assert.equal(extractCallerScriptFromStack(stack, true), 'https://cdn.example.com/fp.js:310:22');
+  });
+
+  it('parses Set-Cookie entries with SameSite, HttpOnly, Secure, and Max-Age days', () => {
+    const entries = parseSetCookieEntries({
+      'Set-Cookie':
+        '_fbp=fb.1.1234567890abcdef; Path=/; Max-Age=7776000; SameSite=None; Secure; HttpOnly\n' +
+        'sess=abc; Path=/; SameSite=Lax',
+    });
+    assert.equal(entries.length, 2);
+    assert.equal(entries[0].name, '_fbp');
+    assert.equal(entries[0].sameSite, 'none');
+    assert.equal(entries[0].secure, true);
+    assert.equal(entries[0].httpOnly, true);
+    assert.equal(entries[0].maxAgeDays, 90);
+    assert.equal(entries[1].name, 'sess');
+    assert.equal(entries[1].sameSite, 'lax');
+  });
+
+  it('attributes fingerprinting, Privacy Sandbox, write attribution, sendBeacon, pixels, and bait probes', () => {
+    const report = analyzePrivacyAndTracking({
+      session: { hostname: 'www.example.com' },
+      events: [
+        {
+          kind: 'hook',
+          hookType: 'fp_canvas',
+          data: {
+            api: 'canvas.toDataURL',
+            stack: ['at Proxy (__devtools_re_collector_internal__/main-hooks.js:10:5)', 'at fp (https://tracker.net/fp.js:88:12)'],
+          },
+        },
+        {
+          kind: 'hook',
+          hookType: 'fp_webgl',
+          data: {
+            api: 'webgl.getParameter',
+            paramName: 'UNMASKED_RENDERER_WEBGL',
+            stack: ['at gpu (https://tracker.net/fp.js:95:7)'],
+          },
+        },
+        {
+          kind: 'hook',
+          hookType: 'ps_topics',
+          data: {
+            api: 'document.browsingTopics',
+            stack: ['at run (https://ad.doubleclick.net/topics.js:12:4)'],
+          },
+        },
+        {
+          kind: 'hook',
+          hookType: 'cookie_write',
+          data: {
+            name: '_ga',
+            sameSite: 'lax',
+            valuePreview: 'GA1.2.9988776655',
+            stack: ['at ga (https://www.googletagmanager.com/gtag/js:5:10)'],
+          },
+        },
+        {
+          kind: 'hook',
+          hookType: 'storage_write',
+          data: {
+            area: 'localStorage',
+            key: '_uid2_token',
+            valuePreview: 'uid2-secret-value',
+            stack: ['at saveId (https://www.example.com/bundle.js:200:3)'],
+          },
+        },
+        {
+          kind: 'hook',
+          hookType: 'send_beacon',
+          data: {
+            url: 'https://collector.tracker.net/log',
+            dataPreview: '{"event":"view"}',
+            stack: ['at ping (https://tracker.net/fp.js:150:8)'],
+          },
+        },
+        {
+          kind: 'hook',
+          hookType: 'bait_probe',
+          data: {
+            api: 'getComputedStyle',
+            tag: 'div',
+            id: 'adsbox',
+            className: 'pub_300x250',
+            stack: ['at check (https://www.example.com/antiab.js:40:2)'],
+          },
+        },
+      ],
+    });
+
+    assert.equal(report.fingerprinting.totalCalls, 3);
+    const fpCaller = report.fingerprinting.callers.find((c) => c.script === 'https://tracker.net/fp.js');
+    assert.ok(fpCaller);
+    assert.equal(fpCaller.count, 2);
+    assert.ok(fpCaller.categories.includes('canvas'));
+    assert.ok(fpCaller.categories.includes('webgl'));
+
+    const psCaller = report.fingerprinting.callers.find((c) => c.script === 'https://ad.doubleclick.net/topics.js');
+    assert.ok(psCaller);
+    assert.ok(psCaller.categories.includes('privacy_sandbox'));
+
+    assert.equal(report.writeAttribution.cookieWrites[0].name, '_ga');
+    assert.equal(report.writeAttribution.storageWrites[0].key, '_uid2_token');
+    assert.equal(report.writeAttribution.beacons[0].kind, 'send_beacon');
+    assert.equal(report.antiAdblockProbes[0].callerScript, 'https://www.example.com/antiab.js');
+    assert.equal(report.antiAdblockProbes[0].target, '#adsbox');
+  });
+
+  it('detects CNAME cloaking via tracker TLS SAN/subject and shared-IP 3P overlap without benign CDN false positives', () => {
+    const report = analyzePrivacyAndTracking({
+      session: { hostname: 'www.news.com' },
+      requests: [
+        // CNAME cloaked 1P subdomain whose cert is an Eulerian SAN
+        {
+          url: 'https://metrics.news.com/collect',
+          isThirdParty: false,
+          remoteIPAddress: '198.51.100.10',
+          securityDetails: {
+            subjectName: 'cname.eulerian.net',
+            issuer: 'DigiCert',
+            sanList: ['*.eulerian.net', 'metrics.news.com'],
+          },
+        },
+        // 1P subdomain sharing IP with blocked 3P tracker
+        {
+          url: 'https://t.news.com/evt',
+          isThirdParty: false,
+          remoteIPAddress: '203.0.113.77',
+          securityDetails: {
+            subjectName: 't.news.com',
+            issuer: 'Let\'s Encrypt',
+            sanList: ['t.news.com'],
+          },
+        },
+        {
+          url: 'https://pixel.adtracker.io/px',
+          isThirdParty: true,
+          failed: true,
+          errorText: 'net::ERR_BLOCKED_BY_CLIENT',
+          tags: ['ad/tracker-keyword'],
+          remoteIPAddress: '203.0.113.77',
+        },
+        // Benign CDN 1P subdomain (Fastly SAN, NOT sharing IP with any tracker) must NOT be flagged
+        {
+          url: 'https://static.news.com/logo.png',
+          isThirdParty: false,
+          remoteIPAddress: '151.101.1.10',
+          securityDetails: {
+            subjectName: 'prod.fastly.net',
+            issuer: 'GlobalSign',
+            sanList: ['*.fastly.net'],
+          },
+        },
+        // Sister CDN (e.g. yimg-like): shares IP with 1P subdomains, 0 blocked, only 1 of 10 ad-tagged -> must NOT be flagged
+        {
+          url: 'https://edge.news.com/api',
+          isThirdParty: false,
+          remoteIPAddress: '192.0.2.50',
+          securityDetails: { subjectName: '*.news.com', issuer: 'DigiCert', sanList: ['*.news.com'] },
+        },
+        ...Array.from({ length: 9 }, (_, i) => ({
+          url: `https://static-cdn.sister.net/img_${i}.webp`,
+          isThirdParty: true,
+          tags: [],
+          remoteIPAddress: '192.0.2.50',
+        })),
+        {
+          url: 'https://static-cdn.sister.net/ad_sprite.js',
+          isThirdParty: true,
+          tags: ['script', 'ad/tracker-keyword'],
+          remoteIPAddress: '192.0.2.50',
+        },
+      ],
+    });
+
+    const hosts = report.cnameAndInfra.suspects.map((s) => s.host);
+    assert.ok(hosts.includes('metrics.news.com'));
+    assert.ok(hosts.includes('t.news.com'));
+    assert.ok(!hosts.includes('static.news.com'));
+    assert.ok(!hosts.includes('edge.news.com'));
+
+    const metricsSuspect = report.cnameAndInfra.suspects.find((s) => s.host === 'metrics.news.com');
+    assert.ok(metricsSuspect.reasons.includes('known_cname_tracker_cert'));
+
+    const sharedSuspect = report.cnameAndInfra.suspects.find((s) => s.host === 't.news.com');
+    assert.ok(sharedSuspect.reasons.includes('shared_ip_with_3p_tracker'));
+    assert.ok(sharedSuspect.relatedThirdParties.includes('pixel.adtracker.io'));
+  });
+
+  it('correlates ID exfiltration, redirect chains, Set-Cookie audits, tracking params, Privacy Sandbox headers, and Audits', () => {
+    const report = analyzePrivacyAndTracking({
+      session: { hostname: 'www.shop.com' },
+      requests: [
+        {
+          url: 'https://sync.adtech.com/bounce?uid=user_token_987654&fbclid=IwAR123abc',
+          isThirdParty: true,
+          status: 200,
+          redirectChain: [
+            { url: 'https://www.shop.com/out', status: 302, setCookie: true },
+            { url: 'https://mid.bounce.net/hop', status: 307, setCookie: false },
+          ],
+          requestHeaders: { 'Sec-Browsing-Topics': '();p=P0000000000' },
+          responseHeaders: {
+            'Set-Cookie': '_ad_uid=user_token_987654; Max-Age=31536000; SameSite=None; Secure',
+            'Observe-Browsing-Topics': '?1',
+          },
+        },
+        {
+          url: 'https://collector.analytics.net/v2/ingest?utm_source=newsletter',
+          isThirdParty: true,
+          status: 200,
+          postData: '{"device":"ls_id_abc123456789"}',
+        },
+      ],
+      latestSnapshot: {
+        storage: {
+          cookies: [
+            { name: '_uid', value: 'user_token_987654' },
+            { name: 'short', value: 'abc' },
+          ],
+          localStorage: {
+            items: {
+              profile: JSON.stringify({ userId: 'ls_id_abc123456789' }),
+              flag: 'true',
+            },
+          },
+          sessionStorage: { items: {} },
+        },
+        overlays: {
+          trackingElements: {
+            pixels: [{ src: 'https://ad.doubleclick.net/px.gif', width: 1, height: 1 }],
+            hiddenIframes: [{ src: 'https://sync.adtech.com/frame.html', width: 0, height: 0 }],
+            preconnects: [{ rel: 'preconnect', href: 'https://ad.doubleclick.net' }],
+          },
+        },
+      },
+      events: [
+        { kind: 'audit', code: 'CookieIssue', summary: 'cookie=test@adtech.com | WarnSameSiteNoneInsecure' },
+        { kind: 'audit', code: 'CookieIssue', summary: 'cookie=test2@adtech.com | WarnSameSiteNoneInsecure' },
+      ],
+    });
+
+    assert.equal(report.redirectChains.length, 1);
+    assert.equal(report.redirectChains[0].hops, 3);
+    assert.equal(report.redirectChains[0].crossDomain, true);
+
+    assert.equal(report.setCookieAudit.length, 1);
+    assert.equal(report.setCookieAudit[0].name, '_ad_uid');
+
+    assert.equal(report.idExfiltration.length, 2);
+    assert.ok(report.idExfiltration.some((x) => x.sourceKey === '_uid' && x.domains.includes('sync.adtech.com')));
+    assert.ok(
+      report.idExfiltration.some(
+        (x) => x.sourceKey === 'profile.userId' && x.domains.includes('collector.analytics.net'),
+      ),
+    );
+
+    assert.ok(report.trackingParams.some((p) => p.param === 'fbclid' && p.host === 'sync.adtech.com'));
+    assert.ok(report.trackingParams.some((p) => p.param === 'utm_source' && p.host === 'collector.analytics.net'));
+    assert.equal(report.privacySandboxHeaders.length, 2);
+    assert.equal(report.audits.length, 1);
+    assert.equal(report.audits[0].count, 2);
+    assert.equal(report.domTracking.pixels.length, 1);
+    assert.equal(report.domTracking.hiddenIframes.length, 1);
+    assert.equal(report.domTracking.preconnects.length, 1);
+  });
+});

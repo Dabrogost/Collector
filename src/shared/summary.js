@@ -1,5 +1,6 @@
 import { getHostname, getRegistrableDomain, isMediaOrManifestRequest } from './classify.js';
 import { formatDuration, mergeChildTargetEvents, truncateString } from './util.js';
+import { analyzePrivacyAndTracking } from './privacy-intel.js';
 
 function mdCell(val) {
   return String(val ?? '')
@@ -126,7 +127,9 @@ export function generateSummaryMarkdown({
   scripts = [],
   events = [],
   latestSnapshot = null,
+  privacyIntel = null,
 }) {
+  const intel = privacyIntel || analyzePrivacyAndTracking({ session, requests, events, latestSnapshot });
   const lines = [];
   const totalRequests = requests.length;
   const thirdPartyCount = requests.filter((r) => r.isThirdParty).length;
@@ -509,10 +512,13 @@ export function generateSummaryMarkdown({
     if (!sig) continue;
     blockedEndpointMap.set(sig, (blockedEndpointMap.get(sig) || 0) + 1);
   }
-  const cosmeticSelectors = overlayCandidates
-    .filter((c) => c.selector && (c.reasons?.includes('large_viewport_overlay') || c.reasons?.includes('fixed_high_z') || c.reasons?.includes('ad_overlay_keyword')))
-    .slice(0, 10)
-    .map((c) => c.selector);
+  const cosmeticSelectors = Array.from(
+    new Set(
+      overlayCandidates
+        .filter((c) => c.selector && (c.reasons?.includes('large_viewport_overlay') || c.reasons?.includes('fixed_high_z') || c.reasons?.includes('ad_overlay_keyword')))
+        .map((c) => c.selector),
+    ),
+  ).slice(0, 10);
   const intervalHooks = events.filter((e) => e.kind === 'hook' && e.hookType === 'set_interval');
   const openHooks = events.filter((e) => e.kind === 'hook' && e.hookType === 'window_open');
   const globalClicks = Array.isArray(latestSnapshot?.overlays?.globalClickListeners)
@@ -599,6 +605,236 @@ export function generateSummaryMarkdown({
     }
   }
   lines.push('');
+
+  // 11. Fingerprinting, Tracking & Privacy Intelligence
+  lines.push('## 11. Fingerprinting, Tracking & Privacy Intelligence');
+  lines.push('');
+
+  const adtech = latestSnapshot?.adtech || null;
+  const hasAdtech =
+    adtech &&
+    ((adtech.detectedTrackers && adtech.detectedTrackers.length > 0) ||
+      adtech.prebid ||
+      adtech.googletag ||
+      adtech.apstag ||
+      adtech.consent);
+
+  const fpCallers = intel.fingerprinting?.callers || [];
+  const baitProbes = intel.antiAdblockProbes || [];
+  const cnameSuspects = intel.cnameAndInfra?.suspects || [];
+  const exfiltrations = intel.idExfiltration || [];
+  const redirectChains = intel.redirectChains || [];
+  const setCookieAudit = intel.setCookieAudit || [];
+  const trackingParams = intel.trackingParams || [];
+  const psHeaders = intel.privacySandboxHeaders || [];
+  const cookieWrites = intel.writeAttribution?.cookieWrites || [];
+  const storageWrites = intel.writeAttribution?.storageWrites || [];
+  const stealthBeacons = intel.writeAttribution?.beacons || [];
+  const crossMsgs = intel.writeAttribution?.crossContextMessages || [];
+  const domPixels = intel.domTracking?.pixels || [];
+  const hiddenIframes = intel.domTracking?.hiddenIframes || [];
+  const preconnects = intel.domTracking?.preconnects || [];
+  const auditGroups = intel.audits || [];
+
+  const anySection11 =
+    hasAdtech ||
+    fpCallers.length > 0 ||
+    baitProbes.length > 0 ||
+    cnameSuspects.length > 0 ||
+    exfiltrations.length > 0 ||
+    redirectChains.length > 0 ||
+    setCookieAudit.length > 0 ||
+    trackingParams.length > 0 ||
+    psHeaders.length > 0 ||
+    cookieWrites.length > 0 ||
+    storageWrites.length > 0 ||
+    stealthBeacons.length > 0 ||
+    crossMsgs.length > 0 ||
+    domPixels.length > 0 ||
+    hiddenIframes.length > 0 ||
+    preconnects.length > 0 ||
+    auditGroups.length > 0;
+
+  if (!anySection11) {
+    lines.push('_No additional fingerprinting, CNAME cloaking, ID exfiltration, or tracking signals detected._');
+    lines.push('');
+    return lines.join('\n');
+  }
+
+  if (hasAdtech) {
+    lines.push('### Ad-Tech, Header-Bidding & Consent State');
+    lines.push('');
+    if (adtech.detectedTrackers?.length > 0) {
+      lines.push(
+        `- **Detected SDK Globals (${adtech.detectedTrackers.length}):** ${adtech.detectedTrackers.map((t) => `\`${mdCell(t.name)}\``).join(', ')}`,
+      );
+    }
+    if (adtech.prebid) {
+      const pb = adtech.prebid;
+      const pbVer = pb.version ? ` v${mdCell(String(pb.version).replace(/^v/i, ''))}` : '';
+      lines.push(
+        `- **Prebid.js${pbVer}:** ${pb.adUnitCount ?? 0} ad units, ${pb.bidResponseCount ?? 0} bid responses${pb.bidders?.length ? `, bidders: ${pb.bidders.map((b) => `\`${mdCell(b)}\``).join(', ')}` : ''}${pb.userIds?.length ? `, EIDs/UserIDs: ${pb.userIds.map((u) => `\`${mdCell(u)}\``).join(', ')}` : ''}`,
+      );
+    }
+    if (adtech.googletag) {
+      lines.push(
+        `- **Google Publisher Tag (GPT):** ${adtech.googletag.slotCount ?? 0} slots${adtech.googletag.pageTargetingKeys?.length ? `, page targeting keys: ${adtech.googletag.pageTargetingKeys.slice(0, 12).map((k) => `\`${mdCell(k)}\``).join(', ')}` : ''}`,
+      );
+    }
+    if (adtech.consent) {
+      const cmpParts = [];
+      if (adtech.consent.tcf) {
+        cmpParts.push(
+          `TCF v2 (CMP #${adtech.consent.tcf.cmpId ?? '?'}, gdpr=${Boolean(adtech.consent.tcf.gdprApplies)}, vendors=${adtech.consent.tcf.vendorConsentCount ?? 0})`,
+        );
+      }
+      if (adtech.consent.usp) cmpParts.push(`USP=${adtech.consent.usp.uspString || 'present'}`);
+      if (adtech.consent.gpp) cmpParts.push(`GPP CMP #${adtech.consent.gpp.cmpId ?? '?'}`);
+      if (cmpParts.length > 0) {
+        lines.push(`- **Consent Frameworks:** ${cmpParts.join('; ')}`);
+      }
+    }
+    lines.push('');
+  }
+
+  if (fpCallers.length > 0) {
+    lines.push('### Browser Fingerprinting & Privacy Sandbox APIs');
+    lines.push('');
+    lines.push('| Script | Categories | APIs | Calls |');
+    lines.push('| --- | --- | --- | ---: |');
+    for (const c of fpCallers.slice(0, 25)) {
+      lines.push(
+        `| \`${mdCell(truncateString(c.script, 140))}\` | ${mdCell(c.categories.join(', '))} | ${mdCell(c.apis.join(', '))} | ${c.count} |`,
+      );
+    }
+    lines.push('');
+  }
+
+  if (baitProbes.length > 0) {
+    lines.push('### Anti-Adblock Bait Probes');
+    lines.push('');
+    lines.push('| Script | API / Probe | Target | Count |');
+    lines.push('| --- | --- | --- | ---: |');
+    for (const b of baitProbes.slice(0, 25)) {
+      lines.push(
+        `| \`${mdCell(truncateString(b.callerScript, 140))}\` | ${mdCell(b.api)} | \`${mdCell(truncateString(b.target, 80))}\` | ${b.count} |`,
+      );
+    }
+    lines.push('');
+  }
+
+  if (cnameSuspects.length > 0) {
+    lines.push('### CNAME Cloaking & Shared-IP Infrastructure Leads');
+    lines.push('');
+    lines.push('| 1P Host | Remote IP | TLS Subject | Reason / Related 3P |');
+    lines.push('| --- | --- | --- | --- |');
+    for (const s of cnameSuspects.slice(0, 25)) {
+      const reasonText = [
+        ...s.reasons,
+        ...(s.relatedThirdParties?.length ? [`shared: ${s.relatedThirdParties.join(', ')}`] : []),
+      ].join('; ');
+      lines.push(
+        `| \`${mdCell(s.host)}\` | \`${mdCell(s.remoteIPAddress || '-')}\` | \`${mdCell(s.tlsSubject || '-')}\` | ${mdCell(truncateString(reasonText, 140))} |`,
+      );
+    }
+    lines.push('');
+  }
+
+  if (exfiltrations.length > 0) {
+    lines.push('### Cross-Domain ID Exfiltration');
+    lines.push('');
+    lines.push('| Source | Key | Token | Leaked Domains | Unblocked |');
+    lines.push('| --- | --- | --- | --- | ---: |');
+    for (const ex of exfiltrations.slice(0, 25)) {
+      lines.push(
+        `| ${mdCell(ex.sourceType)} | \`${mdCell(truncateString(ex.sourceKey, 60))}\` | \`${mdCell(ex.tokenPreview)}\` | ${mdCell(truncateString(ex.domains.join(', '), 120))} | ${ex.unblockedCount} |`,
+      );
+    }
+    lines.push('');
+  }
+
+  if (redirectChains.length > 0) {
+    lines.push('### Multi-Hop Redirect / Bounce Chains');
+    lines.push('');
+    for (const rc of redirectChains.slice(0, 15)) {
+      const hopStr = rc.chain.map((h) => `\`${mdCell(truncateString(h.url, 80))}\` (${h.status ?? '-'})`).join(' -> ');
+      lines.push(`- **${rc.hops} hops${rc.crossDomain ? ' (cross-domain)' : ''}:** ${hopStr}${rc.errorText ? ` [${mdCell(rc.errorText)}]` : ''}`);
+    }
+    lines.push('');
+  }
+
+  if (setCookieAudit.length > 0 || trackingParams.length > 0 || psHeaders.length > 0) {
+    lines.push('### Cookies, Tracking Parameters & Privacy Sandbox Headers');
+    lines.push('');
+    if (setCookieAudit.length > 0) {
+      lines.push(
+        `- **Notable Set-Cookie headers (${setCookieAudit.length}):** ${setCookieAudit.slice(0, 15).map((c) => `\`${mdCell(c.host)}\` \`${mdCell(c.name)}\` (${c.sameSite || 'unspecified'}, maxAge=${c.maxAgeDays ?? 'session'}d)`).join('; ')}`,
+      );
+    }
+    if (trackingParams.length > 0) {
+      lines.push(
+        `- **Tracking Query Params (${trackingParams.length} host/param pairs):** ${trackingParams.slice(0, 15).map((p) => `\`${mdCell(p.param)}\` on \`${mdCell(p.host)}\` (${p.count}x)`).join('; ')}`,
+      );
+    }
+    if (psHeaders.length > 0) {
+      lines.push(
+        `- **Chrome Privacy Sandbox Headers (${psHeaders.length}):** ${psHeaders.slice(0, 15).map((h) => `${h.direction} \`${mdCell(h.header)}\` on \`${mdCell(h.host)}\` (${h.count}x)`).join('; ')}`,
+      );
+    }
+    lines.push('');
+  }
+
+  if (cookieWrites.length > 0 || storageWrites.length > 0 || stealthBeacons.length > 0 || crossMsgs.length > 0) {
+    lines.push('### Write Attribution & Stealth Beacons');
+    lines.push('');
+    if (cookieWrites.length > 0) {
+      lines.push(
+        `- **JS Cookie Writes (${cookieWrites.length}):** ${cookieWrites.slice(0, 15).map((w) => `\`${mdCell(w.name)}\` by \`${mdCell(truncateString(w.callerScript, 80))}\` (${w.count}x)`).join('; ')}`,
+      );
+    }
+    if (storageWrites.length > 0) {
+      lines.push(
+        `- **WebStorage Writes (${storageWrites.length}):** ${storageWrites.slice(0, 15).map((w) => `${w.area} \`${mdCell(truncateString(w.key, 50))}\` by \`${mdCell(truncateString(w.callerScript, 80))}\``).join('; ')}`,
+      );
+    }
+    if (stealthBeacons.length > 0) {
+      lines.push(
+        `- **sendBeacon / Pixel Attribution (${stealthBeacons.length}):** ${stealthBeacons.slice(0, 15).map((b) => `${b.kind} \`${mdCell(truncateString(b.url, 90))}\` by \`${mdCell(truncateString(b.callerScript, 80))}\``).join('; ')}`,
+      );
+    }
+    if (crossMsgs.length > 0) {
+      lines.push(
+        `- **postMessage / BroadcastChannel (${crossMsgs.length}):** ${crossMsgs.slice(0, 10).map((m) => `${m.kind} -> \`${mdCell(m.target)}\` by \`${mdCell(truncateString(m.callerScript, 80))}\``).join('; ')}`,
+      );
+    }
+    lines.push('');
+  }
+
+  if (domPixels.length > 0 || hiddenIframes.length > 0 || preconnects.length > 0) {
+    lines.push('### DOM Tracking Pixels, Hidden Iframes & Preconnects');
+    lines.push('');
+    if (domPixels.length > 0) {
+      lines.push(`- **1x1 / 0x0 Tracking Pixels (${domPixels.length}):** ${domPixels.slice(0, 15).map((p) => `\`${mdCell(truncateString(p.src, 100))}\``).join(', ')}`);
+    }
+    if (hiddenIframes.length > 0) {
+      lines.push(`- **Hidden / Tiny Iframes (${hiddenIframes.length}):** ${hiddenIframes.slice(0, 15).map((f) => `\`${mdCell(truncateString(f.src, 100))}\``).join(', ')}`);
+    }
+    if (preconnects.length > 0) {
+      lines.push(`- **Preconnect / DNS-Prefetch Hints (${preconnects.length}):** ${preconnects.slice(0, 15).map((p) => `\`${mdCell(truncateString(p.href, 90))}\``).join(', ')}`);
+    }
+    lines.push('');
+  }
+
+  if (auditGroups.length > 0) {
+    lines.push('### Chromium Audits Issues');
+    lines.push('');
+    lines.push('| Issue Code | Count | Sample |');
+    lines.push('| --- | ---: | --- |');
+    for (const a of auditGroups.slice(0, 20)) {
+      lines.push(`| \`${mdCell(a.code)}\` | ${a.count} | ${mdCell(truncateString(a.samples[0] || '', 140))} |`);
+    }
+    lines.push('');
+  }
 
   return lines.join('\n');
 }

@@ -133,6 +133,60 @@ function flattenInitiator(initiator) {
   };
 }
 
+function extractHeaderCaseInsensitive(headersObj, targetName) {
+  if (!headersObj || typeof headersObj !== 'object') return null;
+  const target = String(targetName || '').toLowerCase();
+  for (const [k, v] of Object.entries(headersObj)) {
+    if (k.toLowerCase() === target && v !== undefined && v !== null) {
+      return Array.isArray(v) ? v.join(', ') : String(v);
+    }
+  }
+  return null;
+}
+
+function summarizeAuditIssue(issue) {
+  const code = issue?.code || 'Unknown';
+  const rawDetails = issue?.details && typeof issue.details === 'object' ? issue.details : {};
+  const subKey = Object.keys(rawDetails)[0] || '';
+  const d = subKey ? rawDetails[subKey] || {} : rawDetails;
+
+  const details = {};
+  if (d.cookie?.name) details.cookieName = truncateString(d.cookie.name, 100);
+  if (d.cookie?.domain) details.cookieDomain = truncateString(d.cookie.domain, 120);
+  if (d.cookieUrl) details.url = truncateString(d.cookieUrl, 240);
+  if (d.request?.url) details.url = truncateString(d.request.url, 240);
+  if (d.blockedURL) details.blockedURL = truncateString(d.blockedURL, 240);
+  if (d.violatedDirective) details.violatedDirective = truncateString(d.violatedDirective, 120);
+  if (d.violationType) details.violationType = truncateString(d.violationType, 120);
+  if (Array.isArray(d.trackingSites)) {
+    details.trackingSites = d.trackingSites.slice(0, 10).map((s) => truncateString(s, 120));
+  }
+  if (Array.isArray(d.cookieExclusionReasons)) {
+    details.exclusionReasons = d.cookieExclusionReasons.slice(0, 6);
+  }
+  if (Array.isArray(d.cookieWarningReasons)) {
+    details.warningReasons = d.cookieWarningReasons.slice(0, 6);
+  }
+  if (d.operation) details.operation = String(d.operation);
+  if (d.site) details.site = truncateString(d.site, 120);
+
+  const parts = [];
+  if (details.cookieName) parts.push(`cookie=${details.cookieName}${details.cookieDomain ? `@${details.cookieDomain}` : ''}`);
+  if (details.violatedDirective) parts.push(`directive=${details.violatedDirective}`);
+  if (details.violationType) parts.push(details.violationType);
+  if (details.trackingSites?.length) parts.push(`sites=${details.trackingSites.join(',')}`);
+  if (details.exclusionReasons?.length) parts.push(details.exclusionReasons.join(','));
+  if (details.warningReasons?.length) parts.push(details.warningReasons.join(','));
+  const targetUrl = details.blockedURL || details.url || details.site;
+  if (targetUrl) parts.push(targetUrl);
+
+  return {
+    code,
+    summary: truncateString(parts.join(' | ') || subKey || code, 300),
+    details,
+  };
+}
+
 function extractPostData(request) {
   if (!request?.hasPostData) return null;
   if (typeof request.postData === 'string' && request.postData.length > 0) {
@@ -278,6 +332,7 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
       mutations: 0,
       wsFrames: 0,
       targets: 0,
+      audits: 0,
     },
   };
 
@@ -309,6 +364,11 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
       await sendCdp(tabId, 'Storage.enable');
     } catch {
       // Storage domain does not require/support Storage.enable in all Chrome versions
+    }
+    try {
+      await sendCdp(tabId, 'Audits.enable');
+    } catch {
+      // Audits domain optional across Chrome builds
     }
 
     if (normalizedOptions.attachChildTargets) {
@@ -482,6 +542,9 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
         } catch {}
         try {
           await sendCdp(childDebuggee, 'DOM.enable');
+        } catch {}
+        try {
+          await sendCdp(childDebuggee, 'Audits.enable');
         } catch {}
         if (active.options?.mainHooks) {
           try {
@@ -801,6 +864,24 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
       break;
     }
 
+    case 'Audits.issueAdded': {
+      const rawCode = params?.issue?.code || 'Unknown';
+      if (rawCode === 'PerformanceIssue' || rawCode === 'LowTextContrastIssue') break;
+      const parsed = summarizeAuditIssue(params?.issue);
+      await addEvent({
+        sessionId,
+        kind: 'audit',
+        targetSessionId: source.sessionId || null,
+        timestamp: Date.now(),
+        code: parsed.code,
+        summary: parsed.summary,
+        details: parsed.details,
+      });
+      await incrementSessionCounts(sessionId, { audits: 1 });
+      onTelemetryChange?.(sessionId);
+      break;
+    }
+
     default:
       break;
   }
@@ -824,9 +905,19 @@ async function handleNetworkEvent(
   switch (method) {
     case 'Network.requestWillBeSent': {
       const isRedirect = Boolean(params.redirectResponse);
+      let priorChain = [];
       if (isRedirect) {
         const existing = await getRequest(sessionId, scopedReqId);
         if (existing) {
+          priorChain = [
+            ...(Array.isArray(existing.redirectChain) ? existing.redirectChain : []),
+            {
+              url: existing.url || '',
+              status: params.redirectResponse.status ?? null,
+              location: params.request?.url || '',
+              setCookie: Boolean(extractHeaderCaseInsensitive(params.redirectResponse.headers, 'set-cookie')),
+            },
+          ].slice(-20);
           const redirectKey = `${sessionId}:${scopedReqId}:redirect:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`;
           await putRequest({
             ...existing,
@@ -840,6 +931,15 @@ async function handleNetworkEvent(
             encodedDataLength: params.redirectResponse.encodedDataLength ?? existing.encodedDataLength ?? 0,
             finishedTimestamp: params.timestamp || existing.timestamp,
           });
+        } else {
+          priorChain = [
+            {
+              url: params.redirectResponse.url || '',
+              status: params.redirectResponse.status ?? null,
+              location: params.request?.url || '',
+              setCookie: Boolean(extractHeaderCaseInsensitive(params.redirectResponse.headers, 'set-cookie')),
+            },
+          ];
         }
       }
 
@@ -904,6 +1004,8 @@ async function handleNetworkEvent(
           bodySkippedReason: base?.bodySkippedReason || null,
           failed: Boolean(base?.failed),
           errorText: base?.errorText || null,
+          redirectChain: isRedirect ? priorChain : (base?.redirectChain || []),
+          securityDetails: base?.securityDetails || null,
         };
       });
 
@@ -977,6 +1079,16 @@ async function handleNetworkEvent(
           isThirdParty: thirdParty,
           isMainDocument: isMainDoc,
           tags,
+          securityDetails: resp.securityDetails
+            ? {
+                protocol: resp.securityDetails.protocol || '',
+                subjectName: resp.securityDetails.subjectName || '',
+                issuer: resp.securityDetails.issuer || '',
+                sanList: Array.isArray(resp.securityDetails.sanList)
+                  ? resp.securityDetails.sanList.slice(0, 40)
+                  : [],
+              }
+            : (prev?.securityDetails || null),
         };
       });
       break;

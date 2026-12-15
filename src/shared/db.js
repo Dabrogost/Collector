@@ -194,6 +194,7 @@ export async function incrementSessionCounts(sessionId, delta) {
       mutations: 0,
       wsFrames: 0,
       targets: 0,
+      audits: 0,
       ...(existing.counts || {}),
     };
     for (const [k, v] of Object.entries(delta || {})) {

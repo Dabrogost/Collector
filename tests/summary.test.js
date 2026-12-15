@@ -166,6 +166,7 @@ describe('summary.js & bundle layout', () => {
       'scripts/cccc1111bbbb_eval.js',
       'runtime/console.jsonl',
       'runtime/globals.json',
+      'runtime/privacy-intel.json',
       'runtime/storage.json',
     ];
 
@@ -192,6 +193,9 @@ describe('summary.js & bundle layout', () => {
       'hasPostData',
       'postDataSize',
       'targetSessionId',
+      'remoteIPAddress',
+      'securitySubject',
+      'redirectChainLength',
     ]);
   });
 
@@ -474,5 +478,95 @@ describe('summary.js & bundle layout', () => {
     assert.doesNotMatch(md, /nulltext\/javascript/);
     assert.doesNotMatch(md, /pharmaceutical_ads/);
     assert.equal((md.match(/`aaaa11112222`/g) || []).length, 2); // once in dynamic table, once in flagged table
+  });
+
+  it('renders Section 11 privacy intel, exports runtime/adtech.json + runtime/audits.jsonl, and deduplicates cosmetic selectors', () => {
+    const richIntelData = {
+      ...sampleData,
+      requests: [
+        ...sampleData.requests,
+        {
+          requestId: 'req-cname',
+          url: 'https://metrics.video.example.com/e',
+          method: 'POST',
+          status: 200,
+          resourceType: 'XHR',
+          isThirdParty: false,
+          remoteIPAddress: '198.51.100.5',
+          securityDetails: { subjectName: 'cname.eulerian.net', issuer: 'DigiCert', sanList: ['cname.eulerian.net'] },
+        },
+        {
+          requestId: 'req-leak',
+          url: 'https://tracker.evil.net/collect?uid=secret_visitor_9988',
+          method: 'GET',
+          status: 200,
+          resourceType: 'Image',
+          isThirdParty: true,
+        },
+      ],
+      events: [
+        ...sampleData.events,
+        { kind: 'audit', code: 'BounceTrackingIssue', summary: 'sites=tracker.evil.net', timestamp: 1700000003700 },
+        {
+          kind: 'hook',
+          hookType: 'fp_canvas',
+          data: { api: 'canvas.toDataURL', stack: ['at f (https://tracker.evil.net/fp.js:10:2)'] },
+          timestamp: 1700000003800,
+        },
+        {
+          kind: 'hook',
+          hookType: 'bait_probe',
+          data: { api: 'getComputedStyle', tag: 'div', id: 'adsbox', stack: ['at b (https://video.example.com/ab.js:22:4)'] },
+          timestamp: 1700000003900,
+        },
+      ],
+      latestSnapshot: {
+        ...sampleData.latestSnapshot,
+        overlays: {
+          ...sampleData.latestSnapshot.overlays,
+          candidates: [
+            ...sampleData.latestSnapshot.overlays.candidates,
+            {
+              tag: 'div',
+              selector: '#paywall-modal',
+              reasons: ['fixed_high_z', 'ad_overlay_keyword'],
+              computed: { position: 'fixed', zIndex: '9999' },
+              rect: { viewportCoverageRatio: 0.6 },
+            },
+          ],
+          trackingElements: {
+            pixels: [{ src: 'https://tracker.evil.net/1x1.gif', width: 1, height: 1 }],
+            hiddenIframes: [],
+            preconnects: [],
+          },
+        },
+        storage: {
+          cookies: [{ name: 'vid', value: 'secret_visitor_9988' }],
+          localStorage: { items: {} },
+          sessionStorage: { items: {} },
+        },
+        adtech: {
+          detectedTrackers: [{ name: 'pbjs', type: 'object' }, { name: 'googletag', type: 'object' }],
+          prebid: { version: 'v9.53.2', adUnitCount: 2, bidResponseCount: 3, bidders: ['rubicon', 'appnexus'], userIds: ['id5-sync.com'] },
+          consent: { tcf: { cmpId: 10, gdprApplies: true, vendorConsentCount: 42 } },
+        },
+      },
+    };
+
+    const bundle = buildBundleFiles(richIntelData);
+    assert.ok(bundle.files.has('runtime/privacy-intel.json'));
+    assert.ok(bundle.files.has('runtime/adtech.json'));
+    assert.ok(bundle.files.has('runtime/audits.jsonl'));
+
+    const md = bundle.files.get('summary.md');
+    assert.match(md, /## 11\. Fingerprinting, Tracking & Privacy Intelligence/);
+    assert.match(md, /Prebid\.js v9\.53\.2:/);
+    assert.match(md, /https:\/\/tracker\.evil\.net\/fp\.js/);
+    assert.match(md, /https:\/\/video\.example\.com\/ab\.js/);
+    assert.match(md, /metrics\.video\.example\.com/);
+    assert.match(md, /secret_visitor_9988/);
+    assert.match(md, /BounceTrackingIssue/);
+    // Duplicate cosmetic selector should appear only once
+    assert.equal((md.match(/example\.com###paywall-modal/g) || []).length, 1);
   });
 });

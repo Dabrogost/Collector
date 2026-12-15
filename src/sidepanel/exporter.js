@@ -9,6 +9,7 @@ import {
 import { inferExtension } from '../shared/classify.js';
 import { buildHar } from '../shared/har.js';
 import { generateSummaryMarkdown } from '../shared/summary.js';
+import { analyzePrivacyAndTracking } from '../shared/privacy-intel.js';
 import { loadFullSessionData, getSetting, setSetting, deleteSetting } from '../shared/db.js';
 
 const EXPORT_DIR_SETTING_KEY = 'exportDirHandle';
@@ -49,10 +50,15 @@ export function buildBundleFiles({
   const files = new Map();
 
   const wsEvents = events.filter((e) => e.kind === 'ws' || e.kind === 'sse');
+  const auditEvents = events.filter((e) => e.kind === 'audit');
   const targetEvents = mergeChildTargetEvents(events);
   const hasScreenshot = Boolean(
     latestSnapshot?.screenshotHash && bodiesByHash.get(latestSnapshot.screenshotHash),
   );
+  const privacyIntel = analyzePrivacyAndTracking({ session, requests, events, latestSnapshot });
+  const trackingPixelsCount =
+    (privacyIntel.domTracking?.pixels?.length || 0) +
+    (privacyIntel.domTracking?.hiddenIframes?.length || 0);
 
   // 1. meta.json
   const meta = {
@@ -78,6 +84,11 @@ export function buildBundleFiles({
       mutationEvents: events.filter((e) => e.kind === 'mutation' || e.kind === 'hook').length,
       wsEvents: wsEvents.length,
       childTargets: targetEvents.length,
+      auditEvents: auditEvents.length,
+      fingerprintEvents: privacyIntel.fingerprinting?.totalCalls ?? 0,
+      cnameSuspects: privacyIntel.cnameAndInfra?.suspects?.length ?? 0,
+      idExfiltrations: privacyIntel.idExfiltration?.length ?? 0,
+      trackingPixels: trackingPixelsCount,
       hasScreenshot,
       snapshots: session?.counts?.snapshots ?? (latestSnapshot ? 1 : 0),
     },
@@ -87,7 +98,7 @@ export function buildBundleFiles({
   // 2. summary.md
   files.set(
     'summary.md',
-    generateSummaryMarkdown({ session, requests, scripts, events, latestSnapshot }),
+    generateSummaryMarkdown({ session, requests, scripts, events, latestSnapshot, privacyIntel }),
   );
 
   // 3. dom/*
@@ -142,6 +153,9 @@ export function buildBundleFiles({
         hasPostData: Boolean(r.hasPostData || r.postData),
         postDataSize: r.postData ? r.postData.length : 0,
         targetSessionId: r.targetSessionId || null,
+        remoteIPAddress: r.remoteIPAddress || '',
+        securitySubject: r.securityDetails?.subjectName || null,
+        redirectChainLength: Array.isArray(r.redirectChain) ? r.redirectChain.length : 0,
       }),
     )
     .join('\n');
@@ -224,6 +238,14 @@ export function buildBundleFiles({
   );
   if (targetEvents.length > 0) {
     files.set('runtime/targets.json', JSON.stringify(targetEvents, null, 2));
+  }
+  files.set('runtime/privacy-intel.json', JSON.stringify(privacyIntel, null, 2));
+  if (latestSnapshot?.adtech) {
+    files.set('runtime/adtech.json', JSON.stringify(latestSnapshot.adtech, null, 2));
+  }
+  if (auditEvents.length > 0) {
+    const auditsJsonl = auditEvents.map((e) => JSON.stringify(e)).join('\n');
+    files.set('runtime/audits.jsonl', `${auditsJsonl}\n`);
   }
 
   return {

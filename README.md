@@ -15,12 +15,12 @@
 
 ## What It Captures
 
-- **Network, WebSockets & POST Payloads:** CDP requests/headers/initiators, `Network.getRequestPostData` payloads, HAR 1.2, `requests.jsonl`, `websockets.jsonl` (WS/SSE frames), and immediate SHA-256 deduplicated body capture (skips binary/media segments by default while keeping `.m3u8`/`.mpd` manifests).
+- **Network, WebSockets, TLS & Redirect Chains:** CDP requests/headers/initiators, `Network.getRequestPostData` payloads, full redirect/bounce chains, TLS `securityDetails` (`subjectName`, `sanList`, `remoteIPAddress`) for CNAME cloaking detection, HAR 1.2, `requests.jsonl`, `websockets.jsonl` (WS/SSE frames), Chrome Privacy Sandbox headers, and immediate SHA-256 deduplicated body capture (skips binary/media segments by default while keeping `.m3u8`/`.mpd` manifests).
 - **Scripts & Obfuscation Triage:** Parsed script sources via `Debugger.getScriptSource` (including inline, `eval`, and `blob:` scripts) across the main tab, cross-origin iframes (OOPIFs), and workers, with `Debugger.setSkipAllPauses({ skip: true })` to bypass `debugger;` loops and obfuscation scoring in `scripts/index.json`.
-- **DOM, Overlays, Listeners & Screenshots:** Initial document HTML, pierced CDP DOM tree, serialized rendered HTML with Shadow DOM/template/iframe markers, overlay/ad candidates with matched CSS rules, `DOMDebugger.getEventListeners` click/popunder listeners, `html`/`body` scroll-lock status, and viewport screenshots (`dom/screenshot.webp`).
-- **Runtime & Storage:** Console logs/exceptions, non-native `window` globals diff, cookies, `localStorage`, `sessionStorage`, `indexedDB` databases/stores, Cache Storage, and Service Worker registrations.
-- **Optional MAIN-World Hooks (off by default):** Non-enumerable `Symbol` ring buffer logging dynamic DOM insertions, `JSON.parse` (>2 KB), `eval`/`Function`, `fetch`, `XMLHttpRequest.open`, `window.open`, `setInterval`/targeted `setTimeout`, and `WebAssembly.instantiate`.
-- **RE & Ad-Block Brief:** Auto-generated `summary.md` highlighting third-party domains, collapsed media/manifest endpoints, top script initiators, dynamic/obfuscated scripts, overlays, OOPIFs/WebSockets, globals, console errors, and starter network/cosmetic/scriptlet filter leads.
+- **DOM, Overlays, Pixels, Listeners & Screenshots:** Initial document HTML, pierced CDP DOM tree, serialized rendered HTML with Shadow DOM/template/iframe markers, overlay/ad candidates with matched CSS rules, hidden `1x1` tracking pixels, hidden sync iframes, `<link rel="preconnect">`, `DOMDebugger.getEventListeners` click/popunder listeners, `html`/`body` scroll-lock status, and viewport screenshots (`dom/screenshot.webp`).
+- **Runtime, Storage, Ad-Tech & Audits:** Console logs/exceptions, Chromium `Audits.issueAdded` warnings (3P cookies, bounce tracking, CSP), non-native `window` globals diff, cookies, `localStorage`, `sessionStorage`, `indexedDB` databases/stores, Cache Storage, Service Worker registrations, and live Prebid.js / GPT / `__tcfapi` / `__uspapi` / `__gpp` consent state (`runtime/adtech.json`).
+- **Optional MAIN-World Hooks (off by default):** Non-enumerable `Symbol` ring buffer logging dynamic DOM insertions, `JSON.parse` (>2 KB), `eval`/`Function`, `fetch`, `XMLHttpRequest.open`, `window.open`, `setInterval`/targeted `setTimeout`, `WebAssembly.instantiate`, browser fingerprinting (Canvas, WebGL, Audio, WebRTC, `userAgentData`, `getBattery`, `enumerateDevices`, `fonts.check`), Privacy Sandbox calls (`browsingTopics`, `runAdAuction`, `joinAdInterestGroup`), JS `document.cookie`/`Storage.setItem`/`sendBeacon`/`new Image().src`/`postMessage`/`BroadcastChannel` write attribution, and anti-adblock bait probing (`getComputedStyle` on bait elements).
+- **RE, Ad-Block & Privacy Intelligence Brief:** Auto-generated `summary.md` (Sections 1-11) and `runtime/privacy-intel.json` highlighting third-party domains, blocked vs. unblocked ad endpoints, CNAME cloaking & shared-IP suspects, cross-domain ID exfiltration, tracking query parameters, fingerprinting scripts, anti-adblock bait probes, and starter network/cosmetic/scriptlet filter leads.
 
 ## Build & Test
 
@@ -86,8 +86,11 @@ google-chrome --silent-debugger-extension-api
 │   ├── index.json
 │   └── <sha256-12>_<name>.js
 └── runtime/
+    ├── adtech.json           # Prebid / GPT / consent CMP & tracker SDK state
+    ├── audits.jsonl          # included when Chromium Audits issues are raised
     ├── console.jsonl
     ├── globals.json
+    ├── privacy-intel.json    # fingerprinting, CNAME/shared-IP, ID leaks & attribution
     ├── storage.json
     └── targets.json          # included when OOPIFs or workers are attached
 ```
