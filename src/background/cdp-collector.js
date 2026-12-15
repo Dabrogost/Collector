@@ -34,10 +34,12 @@ const TEXT_ENCODER = new TextEncoder();
 const MAX_SCRIPT_BYTES = 15 * 1024 * 1024;
 const MAX_POST_DATA_CHARS = 64000;
 const MAX_WS_FRAMES_PER_SESSION = 2000;
+const MAX_AUDITS_PER_SESSION = 500;
 const CHILD_TARGET_TYPES = new Set(['iframe', 'worker', 'service_worker', 'shared_worker']);
 
 // Ephemeral queues to serialize concurrent CDP handlers per requestId / session metadata without storing capture state.
 const inFlightRequestOps = new Map();
+const sessionAuditDedupe = new Map();
 let sessionPatchChain = Promise.resolve();
 
 function enqueueRequestOp(opKey, fn) {
@@ -338,6 +340,8 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
 
   try {
     // Persist session & active marker BEFORE enabling domains so replayed scriptParsed events are captured
+    sessionAuditDedupe.clear();
+    sessionAuditDedupe.set(sessionId, new Set());
     await createSession(sessionRecord);
     await setActiveSession({
       sessionId,
@@ -868,6 +872,15 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
       const rawCode = params?.issue?.code || 'Unknown';
       if (rawCode === 'PerformanceIssue' || rawCode === 'LowTextContrastIssue') break;
       const parsed = summarizeAuditIssue(params?.issue);
+      let seen = sessionAuditDedupe.get(sessionId);
+      if (!seen) {
+        seen = new Set();
+        sessionAuditDedupe.set(sessionId, seen);
+      }
+      if (seen.size >= MAX_AUDITS_PER_SESSION) break;
+      const auditKey = `${parsed.code}\0${parsed.summary}`;
+      if (seen.has(auditKey)) break;
+      seen.add(auditKey);
       await addEvent({
         sessionId,
         kind: 'audit',

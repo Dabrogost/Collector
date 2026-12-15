@@ -502,6 +502,9 @@ describe('summary.js & bundle layout', () => {
           status: 200,
           resourceType: 'Image',
           isThirdParty: true,
+          responseHeaders: {
+            'Set-Cookie': 'sess_track=xyz; Path=/; SameSite=None; Secure',
+          },
         },
       ],
       events: [
@@ -566,6 +569,8 @@ describe('summary.js & bundle layout', () => {
     assert.match(md, /metrics\.video\.example\.com/);
     assert.match(md, /secret_visitor_9988/);
     assert.match(md, /BounceTrackingIssue/);
+    assert.match(md, /maxAge=session\)/);
+    assert.doesNotMatch(md, /maxAge=sessiond/);
     // Duplicate cosmetic selector should appear only once
     assert.equal((md.match(/example\.com###paywall-modal/g) || []).length, 1);
   });

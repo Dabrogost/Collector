@@ -768,7 +768,7 @@ export function generateSummaryMarkdown({
     lines.push('');
     if (setCookieAudit.length > 0) {
       lines.push(
-        `- **Notable Set-Cookie headers (${setCookieAudit.length}):** ${setCookieAudit.slice(0, 15).map((c) => `\`${mdCell(c.host)}\` \`${mdCell(c.name)}\` (${c.sameSite || 'unspecified'}, maxAge=${c.maxAgeDays ?? 'session'}d)`).join('; ')}`,
+        `- **Notable Set-Cookie headers (${setCookieAudit.length}):** ${setCookieAudit.slice(0, 15).map((c) => `\`${mdCell(c.host)}\` \`${mdCell(c.name)}\` (${c.sameSite || 'unspecified'}, maxAge=${c.maxAgeDays !== null && c.maxAgeDays !== undefined ? `${c.maxAgeDays}d` : 'session'})`).join('; ')}`,
       );
     }
     if (trackingParams.length > 0) {

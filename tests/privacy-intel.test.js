@@ -210,8 +210,17 @@ describe('privacy-intel.js', () => {
     const report = analyzePrivacyAndTracking({
       session: { hostname: 'www.shop.com' },
       requests: [
+        // Archived intermediate hop should not emit a duplicate prefix chain
+        {
+          url: 'https://mid.bounce.net/hop',
+          redirected: true,
+          isThirdParty: true,
+          status: 307,
+          redirectChain: [{ url: 'https://www.shop.com/out', status: 302, setCookie: true }],
+        },
         {
           url: 'https://sync.adtech.com/bounce?uid=user_token_987654&fbclid=IwAR123abc',
+          redirected: false,
           isThirdParty: true,
           status: 200,
           redirectChain: [

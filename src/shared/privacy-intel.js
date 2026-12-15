@@ -547,6 +547,7 @@ function buildCnameAndInfraReport(session, requests) {
 function buildRedirectChainsReport(requests) {
   const chains = [];
   for (const req of requests) {
+    if (req?.redirected) continue;
     if (!Array.isArray(req?.redirectChain) || req.redirectChain.length === 0) continue;
     const fullChain = [
       ...req.redirectChain,
