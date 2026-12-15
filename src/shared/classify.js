@@ -334,6 +334,15 @@ export function analyzeScriptObfuscation(source = '') {
     score += 15;
   }
 
+  const cffStateLoops = sample.match(
+    /for\s*\([^;{]*=\s*\d+[^;]*;\s*[a-zA-Z_$][\w$]*\s*!=\s*\d+\s*;\s*\)/g,
+  );
+  const cffWhileSwitch = /while\s*\(\s*(?:!!\[\]|true|1)\s*\)\s*\{\s*switch\s*\(/.test(sample);
+  if ((cffStateLoops && cffStateLoops.length >= 3) || cffWhileSwitch) {
+    signals.push('control_flow_flattening');
+    score += 25;
+  }
+
   if (sample.length > 10_000) {
     const lineCount = (sample.match(/\n/g) || []).length + 1;
     const avgLineLen = sample.length / lineCount;

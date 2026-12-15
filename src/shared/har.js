@@ -230,6 +230,7 @@ export function buildHar({ session, requests = [], bodiesByHash = new Map() }) {
       _initiator: req.initiator || null,
       _failed: Boolean(req.failed),
       _errorText: req.errorText || null,
+      _blockedReason: req.blockedReason || null,
     };
   });
 

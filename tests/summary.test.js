@@ -180,6 +180,9 @@ describe('summary.js & bundle layout', () => {
       'url',
       'method',
       'status',
+      'failed',
+      'errorText',
+      'blockedReason',
       'resourceType',
       'mime',
       'isThirdParty',
@@ -331,5 +334,98 @@ describe('summary.js & bundle layout', () => {
     const targets = JSON.parse(bundle.files.get('runtime/targets.json'));
     assert.equal(targets.length, 1);
     assert.equal(targets[0].url, 'https://tpc.googlesyndication.com/sodar/5k7CCto5.html');
+  });
+
+  it('unmasks internal MAIN-world hook frames, separates blocked vs unblocked ad leads, and sorts dynamic scripts by size', () => {
+    const data = {
+      session: sampleData.session,
+      requests: [
+        {
+          requestId: 'req-blocked-ad',
+          url: 'https://googleads.g.doubleclick.net/pagead/id?x=1',
+          method: 'GET',
+          status: null,
+          failed: true,
+          errorText: 'net::ERR_BLOCKED_BY_CLIENT',
+          blockedReason: 'other',
+          resourceType: 'XHR',
+          isThirdParty: true,
+          tags: ['xhr/fetch', 'ad/tracker-keyword'],
+          initiator: {
+            type: 'script',
+            url: '__devtools_re_collector_internal__/main-hooks.js',
+            stack: [
+              { functionName: 'fetch', url: '__devtools_re_collector_internal__/main-hooks.js', lineNumber: 201, columnNumber: 25 },
+              { functionName: 'sendAd', url: 'https://video.example.com/app.js', lineNumber: 88, columnNumber: 4 },
+            ],
+          },
+        },
+        {
+          requestId: 'req-leaked-ad',
+          url: 'https://www.google.com/pagead/lvz?evtid=123',
+          method: 'GET',
+          status: 200,
+          failed: false,
+          resourceType: 'Image',
+          isThirdParty: true,
+          tags: ['ad/tracker-keyword'],
+        },
+        {
+          requestId: 'req-failed-media',
+          url: 'https://rr1.googlevideo.com/videoplayback?id=1',
+          method: 'GET',
+          status: null,
+          failed: true,
+          errorText: 'net::ERR_TUNNEL_CONNECTION_FAILED',
+          resourceType: 'Fetch',
+          isThirdParty: true,
+          tags: ['xhr/fetch', 'media-api'],
+          initiator: {
+            type: 'script',
+            url: '__devtools_re_collector_internal__/main-hooks.js',
+            stack: [
+              { functionName: 'fetch', url: '__devtools_re_collector_internal__/main-hooks.js', lineNumber: 201, columnNumber: 25 },
+              { functionName: 'fetchChunk', url: 'https://video.example.com/player.js', lineNumber: 320, columnNumber: 9 },
+            ],
+          },
+        },
+      ],
+      scripts: [
+        { scriptId: 's-tiny', url: '', hash: '111111111111', isEval: true, length: 2 },
+        { scriptId: 's-big', url: '', hash: '222222222222', isEval: true, length: 65000 },
+      ],
+      events: [],
+    };
+
+    const md = generateSummaryMarkdown(data);
+    // Internal hook frame must be unmasked to real site scripts
+    assert.doesNotMatch(md, /__devtools_re_collector_internal__/);
+    assert.match(md, /https:\/\/video\.example\.com\/player\.js:320:9/);
+    assert.match(md, /https:\/\/video\.example\.com\/app\.js/);
+    // Media failure shows errorText instead of '-'
+    assert.match(md, /\| 1 \| GET \| ERR_TUNNEL_CONNECTION_FAILED \|/);
+    // Capture metadata counts blocked and other failed
+    assert.match(md, /1 blocked by client, 1 other failed/);
+    // Section 10 separates unblocked leak from already-blocked domain
+    assert.match(md, /Unblocked Ad\/Tracker Endpoints/);
+    assert.match(md, /https:\/\/www\.google\.com\/pagead\/lvz/);
+    assert.match(md, /Already Blocked by Client/);
+    assert.match(md, /https:\/\/googleads\.g\.doubleclick\.net\/pagead\/id/);
+    assert.doesNotMatch(md, /\|\|googleads\.g\.doubleclick\.net\^/);
+    assert.match(md, /\|\|www\.google\.com\^/);
+    // Section 5 puts largest dynamic script before tiny stub
+    assert.ok(md.indexOf('`s-big`') < md.indexOf('`s-tiny`'));
+
+    // requests.jsonl and HAR include failed / errorText / blockedReason
+    const bundle = buildBundleFiles(data);
+    const reqLines = bundle.files.get('network/requests.jsonl').trim().split('\n').map(JSON.parse);
+    const blockedLine = reqLines.find((r) => r.id === 'req-blocked-ad');
+    assert.equal(blockedLine.failed, true);
+    assert.equal(blockedLine.errorText, 'net::ERR_BLOCKED_BY_CLIENT');
+    assert.equal(blockedLine.blockedReason, 'other');
+
+    const har = JSON.parse(bundle.files.get('network/requests.har'));
+    const blockedHar = har.log.entries.find((e) => e.request.url.includes('doubleclick'));
+    assert.equal(blockedHar._blockedReason, 'other');
   });
 });

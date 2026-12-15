@@ -163,5 +163,14 @@ describe('classify.js', () => {
     assert.ok(obf.signals.includes('dynamic_eval'));
     assert.ok(obf.signals.includes('string_decoding'));
     assert.ok(obf.signals.includes('anti_debug_statement'));
+
+    const cff = analyzeScriptObfuscation(
+      'function a(){for(var s=10;s!=42;)if(s==10)s=42;}' +
+        'function b(){for(var t=5;t!=99;)if(t==5)t=99;}' +
+        'function c(){for(var u=1;u!=7;)if(u==1)u=7;}' +
+        'eval(atob("MQ=="));',
+    );
+    assert.ok(cff.signals.includes('control_flow_flattening'));
+    assert.ok(cff.score >= 55);
   });
 });

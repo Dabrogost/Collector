@@ -1151,19 +1151,19 @@ async function handleNetworkEvent(
     }
 
     case 'Network.loadingFailed': {
-      await upsertRequest(sessionId, scopedReqId, (prev, key) => ({
-        ...(prev || {
-          key,
-          sessionId,
-          requestId: scopedReqId,
-          rawRequestId: rawReqId,
-          targetSessionId: source.sessionId || null,
-        }),
-        failed: true,
-        canceled: Boolean(params.canceled),
-        errorText: truncateString(params.errorText || 'Failed', 300),
-        finishedTimestamp: params.timestamp || prev?.finishedTimestamp || null,
-      }));
+      await upsertRequest(sessionId, scopedReqId, (prev) => {
+        if (!prev) return null;
+        return {
+          ...prev,
+          failed: true,
+          canceled: Boolean(params.canceled),
+          errorText: truncateString(params.errorText || 'Failed', 300),
+          blockedReason: params.blockedReason
+            ? truncateString(String(params.blockedReason), 120)
+            : (prev.blockedReason || null),
+          finishedTimestamp: params.timestamp || prev.finishedTimestamp || null,
+        };
+      });
       break;
     }
 

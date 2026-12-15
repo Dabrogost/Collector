@@ -9,16 +9,50 @@ function mdCell(val) {
     .trim();
 }
 
+function isInternalCollectorUrl(url) {
+  return String(url || '').startsWith('__devtools_re_collector_internal__');
+}
+
+function isWrapperInitiatorUrl(url) {
+  const s = String(url || '');
+  return !s || s.startsWith('chrome-extension://') || isInternalCollectorUrl(s);
+}
+
+function isBlockedByClient(req) {
+  return Boolean(req?.failed) && /ERR_BLOCKED_BY_CLIENT/i.test(String(req?.errorText || ''));
+}
+
+function formatRequestStatusCell(req) {
+  if (req?.status !== null && req?.status !== undefined) return String(req.status);
+  if (req?.failed && req?.errorText) {
+    return String(req.errorText).replace(/^net::/i, '');
+  }
+  return '-';
+}
+
 function pickBestInitiatorFrame(req) {
   const init = req?.initiator;
   if (!init) return null;
   const stack = Array.isArray(init.stack) ? init.stack : [];
   for (const frame of stack) {
-    if (frame?.url && !frame.url.startsWith('chrome-extension://')) {
+    if (frame?.url && !isWrapperInitiatorUrl(frame.url)) {
       return frame;
     }
   }
-  if (init.url && !init.url.startsWith('chrome-extension://')) {
+  if (init.url && !isWrapperInitiatorUrl(init.url)) {
+    return {
+      url: init.url,
+      lineNumber: init.lineNumber,
+      columnNumber: init.columnNumber,
+    };
+  }
+  // Fallback: prefer an external extension frame over our own internal MAIN-world hook wrapper
+  for (const frame of stack) {
+    if (frame?.url && !isInternalCollectorUrl(frame.url)) {
+      return frame;
+    }
+  }
+  if (init.url && !isInternalCollectorUrl(init.url)) {
     return {
       url: init.url,
       lineNumber: init.lineNumber,
@@ -82,6 +116,8 @@ export function generateSummaryMarkdown({
   const totalRequests = requests.length;
   const thirdPartyCount = requests.filter((r) => r.isThirdParty).length;
   const firstPartyCount = totalRequests - thirdPartyCount;
+  const blockedByClientReqs = requests.filter((r) => isBlockedByClient(r));
+  const otherFailedCount = requests.filter((r) => r.failed && !isBlockedByClient(r)).length;
   const capturedBodiesCount = requests.filter((r) => Boolean(r.bodyHash)).length;
   const durationMs =
     session?.endedAt && session?.startedAt
@@ -109,7 +145,12 @@ export function generateSummaryMarkdown({
   lines.push(`- **Ended:** ${session?.endedAt ? new Date(session.endedAt).toISOString() : 'N/A'}`);
   lines.push(`- **Duration:** ${durationMs ? formatDuration(durationMs) : 'N/A'}`);
   lines.push(`- **Status:** ${session?.status || 'unknown'}${session?.detachReason ? ` (${session.detachReason})` : ''}`);
-  lines.push(`- **Requests:** ${totalRequests} total (${firstPartyCount} first-party, ${thirdPartyCount} third-party)`);
+  const failureSummaryParts = [];
+  if (blockedByClientReqs.length > 0) failureSummaryParts.push(`${blockedByClientReqs.length} blocked by client`);
+  if (otherFailedCount > 0) failureSummaryParts.push(`${otherFailedCount} other failed`);
+  lines.push(
+    `- **Requests:** ${totalRequests} total (${firstPartyCount} first-party, ${thirdPartyCount} third-party${failureSummaryParts.length ? `, ${failureSummaryParts.join(', ')}` : ''})`,
+  );
   lines.push(`- **Captured Bodies:** ${capturedBodiesCount}`);
   lines.push(`- **Captured Scripts:** ${scripts.length}`);
   lines.push(`- **Child Targets (OOPIFs / Workers):** ${targetEvents.length}`);
@@ -130,10 +171,11 @@ export function generateSummaryMarkdown({
     const host = getHostname(req.url) || 'unknown';
     let entry = domainMap.get(host);
     if (!entry) {
-      entry = { domain: host, count: 0, resourceTypes: new Set(), tags: new Set() };
+      entry = { domain: host, count: 0, blockedCount: 0, resourceTypes: new Set(), tags: new Set() };
       domainMap.set(host, entry);
     }
     entry.count += 1;
+    if (isBlockedByClient(req)) entry.blockedCount += 1;
     if (req.resourceType) entry.resourceTypes.add(req.resourceType);
     for (const tag of req.tags || []) {
       entry.tags.add(tag);
@@ -143,11 +185,11 @@ export function generateSummaryMarkdown({
   if (domainRows.length === 0) {
     lines.push('_No third-party requests captured._');
   } else {
-    lines.push('| Domain | Requests | Resource Types | Tags |');
-    lines.push('| --- | ---: | --- | --- |');
+    lines.push('| Domain | Requests | Blocked | Resource Types | Tags |');
+    lines.push('| --- | ---: | ---: | --- | --- |');
     for (const row of domainRows.slice(0, 60)) {
       lines.push(
-        `| \`${mdCell(row.domain)}\` | ${row.count} | ${mdCell(Array.from(row.resourceTypes).join(', '))} | ${mdCell(Array.from(row.tags).join(', '))} |`,
+        `| \`${mdCell(row.domain)}\` | ${row.count} | ${row.blockedCount} | ${mdCell(Array.from(row.resourceTypes).join(', '))} | ${mdCell(Array.from(row.tags).join(', '))} |`,
       );
     }
   }
@@ -163,7 +205,7 @@ export function generateSummaryMarkdown({
     const groupedMedia = new Map();
     for (const req of mediaReqs) {
       const method = req.method || 'GET';
-      const status = req.status ?? '-';
+      const status = formatRequestStatusCell(req);
       const initLoc = formatInitiatorLocation(req);
       const sig = endpointSignature(req.url);
       const groupKey = `${method}\0${status}\0${sig}\0${initLoc}`;
@@ -186,7 +228,7 @@ export function generateSummaryMarkdown({
     lines.push('| ---: | --- | ---: | --- | --- | --- |');
     for (const row of mediaRows.slice(0, 50)) {
       lines.push(
-        `| ${row.count} | ${mdCell(row.method)} | ${row.status} | ${mdCell(row.tagStr)} | \`${mdCell(truncateString(row.sampleUrl, 160))}\` | \`${mdCell(truncateString(row.initLoc, 130))}\` |`,
+        `| ${row.count} | ${mdCell(row.method)} | ${mdCell(row.status)} | ${mdCell(row.tagStr)} | \`${mdCell(truncateString(row.sampleUrl, 160))}\` | \`${mdCell(truncateString(row.initLoc, 130))}\` |`,
       );
     }
   }
@@ -230,7 +272,9 @@ export function generateSummaryMarkdown({
   // 5. Inline / Eval / Dynamic & Obfuscated Scripts
   lines.push('## 5. Inline / Eval / Dynamic Scripts');
   lines.push('');
-  const dynamicScripts = scripts.filter((s) => s.isEval || s.isBlob || s.isInline || !s.url);
+  const dynamicScripts = scripts
+    .filter((s) => s.isEval || s.isBlob || s.isInline || !s.url)
+    .sort((a, b) => (b.length || 0) - (a.length || 0));
   if (dynamicScripts.length === 0) {
     lines.push('_No inline, eval, or blob scripts captured._');
   } else {
@@ -241,6 +285,10 @@ export function generateSummaryMarkdown({
       lines.push(
         `| ${kind} | \`${mdCell(sc.scriptId)}\` | ${sc.length ?? 0} | \`${mdCell((sc.hash || '').slice(0, 12))}\` | \`${mdCell(truncateString(sc.url || '(anonymous eval)', 140))}\` |`,
       );
+    }
+    if (dynamicScripts.length > 50) {
+      lines.push('');
+      lines.push(`_Showing largest 50 of ${dynamicScripts.length} inline/eval/blob scripts (see \`scripts/index.json\` for all)._`);
     }
   }
   lines.push('');
@@ -380,12 +428,12 @@ export function generateSummaryMarkdown({
         url: ev.url || '',
         sent: 0,
         received: 0,
-        initiator: ev.initiator?.stack?.[0]?.url || ev.initiator?.url || '',
+        initiator: pickBestInitiatorFrame({ initiator: ev.initiator })?.url || '',
       };
       wsSummaryMap.set(key, entry);
     }
     if (ev.url) entry.url = ev.url;
-    if (ev.initiator) entry.initiator = ev.initiator?.stack?.[0]?.url || ev.initiator?.url || entry.initiator;
+    if (ev.initiator) entry.initiator = pickBestInitiatorFrame({ initiator: ev.initiator })?.url || entry.initiator;
     if (ev.wsEvent === 'frame_sent') entry.sent += 1;
     if (ev.wsEvent === 'frame_received' || ev.wsEvent === 'sse_message') entry.received += 1;
   }
@@ -409,13 +457,37 @@ export function generateSummaryMarkdown({
   lines.push('## 10. Ad-Block Filter & Scriptlet Leads');
   lines.push('');
   const pageDomain = getRegistrableDomain(session?.hostname || '') || session?.hostname || 'example.com';
-  const adDomains = Array.from(
+  const unblockedAdDomains = Array.from(
     new Set(
       domainRows
-        .filter((d) => d.tags.has('ad/tracker-keyword'))
+        .filter((d) => d.tags.has('ad/tracker-keyword') && d.blockedCount < d.count)
         .map((d) => d.domain),
     ),
   );
+  const unblockedAdEndpoints = new Map();
+  for (const req of requests) {
+    if (isBlockedByClient(req) || req.failed) continue;
+    if (!(req.tags || []).includes('ad/tracker-keyword')) continue;
+    const sig = endpointSignature(req.url);
+    if (!sig) continue;
+    const existing = unblockedAdEndpoints.get(sig);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      unblockedAdEndpoints.set(sig, {
+        sig,
+        status: req.status ?? '-',
+        isThirdParty: Boolean(req.isThirdParty),
+        count: 1,
+      });
+    }
+  }
+  const blockedEndpointMap = new Map();
+  for (const req of blockedByClientReqs) {
+    const sig = endpointSignature(req.url);
+    if (!sig) continue;
+    blockedEndpointMap.set(sig, (blockedEndpointMap.get(sig) || 0) + 1);
+  }
   const cosmeticSelectors = overlayCandidates
     .filter((c) => c.selector && (c.reasons?.includes('large_viewport_overlay') || c.reasons?.includes('fixed_high_z') || c.reasons?.includes('ad_overlay_keyword')))
     .slice(0, 10)
@@ -426,16 +498,51 @@ export function generateSummaryMarkdown({
     ? latestSnapshot.overlays.globalClickListeners
     : [];
 
-  if (adDomains.length === 0 && cosmeticSelectors.length === 0 && !scrollLock?.locked && intervalHooks.length === 0 && openHooks.length === 0 && globalClicks.length === 0) {
+  if (
+    unblockedAdDomains.length === 0 &&
+    unblockedAdEndpoints.size === 0 &&
+    blockedEndpointMap.size === 0 &&
+    cosmeticSelectors.length === 0 &&
+    !scrollLock?.locked &&
+    intervalHooks.length === 0 &&
+    openHooks.length === 0 &&
+    globalClicks.length === 0
+  ) {
     lines.push('_No automated filter or scriptlet leads generated for this session._');
   } else {
-    if (adDomains.length > 0) {
-      lines.push('**Network Domain Leads (verify before adding):**');
+    if (unblockedAdDomains.length > 0) {
+      lines.push('**Network Domain Leads (unblocked, verify before adding):**');
       lines.push('```adblock');
-      for (const dom of adDomains.slice(0, 20)) {
+      for (const dom of unblockedAdDomains.slice(0, 20)) {
         lines.push(`||${dom}^`);
       }
       lines.push('```');
+      lines.push('');
+    }
+
+    if (unblockedAdEndpoints.size > 0 && blockedByClientReqs.length > 0) {
+      lines.push('**Unblocked Ad/Tracker Endpoints (bypassed active ad-blocker):**');
+      lines.push('');
+      lines.push('| Count | Status | Scope | Endpoint |');
+      lines.push('| ---: | ---: | --- | --- |');
+      const unblockedList = Array.from(unblockedAdEndpoints.values()).sort((a, b) => b.count - a.count);
+      for (const ep of unblockedList.slice(0, 25)) {
+        lines.push(
+          `| ${ep.count} | ${mdCell(ep.status)} | ${ep.isThirdParty ? '3P' : '1P'} | \`${mdCell(truncateString(ep.sig, 140))}\` |`,
+        );
+      }
+      lines.push('');
+    }
+
+    if (blockedEndpointMap.size > 0) {
+      const blockedList = Array.from(blockedEndpointMap.entries()).sort((a, b) => b[1] - a[1]);
+      lines.push(`**Already Blocked by Client (\`ERR_BLOCKED_BY_CLIENT\` — ${blockedByClientReqs.length} requests):**`);
+      lines.push('');
+      lines.push('| Count | Blocked Endpoint |');
+      lines.push('| ---: | --- |');
+      for (const [sig, count] of blockedList.slice(0, 25)) {
+        lines.push(`| ${count} | \`${mdCell(truncateString(sig, 140))}\` |`);
+      }
       lines.push('');
     }
 
