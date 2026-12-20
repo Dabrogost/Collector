@@ -9,6 +9,8 @@
 
   const MAX_BUFFER = 8000;
   const MAX_STR = 1000;
+  const MAX_FULL_UNPACK = 131072;
+  const MAX_UNPACK_BUDGET = 2 * 1024 * 1024;
   const OVERLAY_KEYWORD_RE =
     /(?:^|[^a-z0-9])(ad|ads|adunit|adslot|advert|advertisement|banner|sponsor|modal|backdrop|popup|popunder|interstitial|paywall|consent|gdpr|dialog)(?:[^a-z0-9]|$)/i;
   const BAIT_ELEMENT_RE =
@@ -29,10 +31,26 @@
   const timerDedupe = new Map();
   const eventDedupe = new Map();
   let dropped = 0;
+  let unpackedBytes = 0;
 
   function trunc(val, max = MAX_STR) {
     const s = typeof val === 'string' ? val : String(val ?? '');
     return s.length <= max ? s : s.slice(0, max - 1) + '…';
+  }
+
+  function takeUnpackFullText(str) {
+    if (typeof str !== 'string' || str.length < 256 || unpackedBytes >= MAX_UNPACK_BUDGET) {
+      return null;
+    }
+    const slice = str.slice(0, MAX_FULL_UNPACK);
+    if (/[\x00-\x08\x0e-\x1f]{4,}/.test(slice.slice(0, 512))) {
+      return null;
+    }
+    unpackedBytes += slice.length;
+    return {
+      text: slice,
+      truncated: str.length > MAX_FULL_UNPACK,
+    };
   }
 
   function allowDedupe(key, maxCount = 5) {
@@ -100,6 +118,7 @@
         const drained = buffer.splice(0, buffer.length);
         const droppedCount = dropped;
         dropped = 0;
+        unpackedBytes = 0;
         return { events: drained, dropped: droppedCount };
       },
     },
@@ -791,10 +810,12 @@
             if (typeof decoded === 'string' && decoded.length >= 64 && UNPACK_SIGNAL_RE.test(decoded)) {
               const stack = captureCallerStack(2);
               if (!isInternalCall(stack) && allowDedupe(`unpack_atob:${decoded.slice(0, 60)}:${stack[0] || ''}`, 5)) {
+                const full = takeUnpackFullText(decoded);
                 pushEvent('hook', 'unpack_atob', {
                   api: 'atob',
                   length: decoded.length,
                   preview: trunc(decoded, 1500),
+                  ...(full ? { fullText: full.text, fullTruncated: full.truncated } : {}),
                   stack,
                 });
               }
@@ -816,10 +837,12 @@
             if (typeof decoded === 'string' && decoded.length >= 256 && UNPACK_SIGNAL_RE.test(decoded)) {
               const stack = captureCallerStack(2);
               if (!isInternalCall(stack) && allowDedupe(`unpack_td:${decoded.slice(0, 60)}:${stack[0] || ''}`, 5)) {
+                const full = takeUnpackFullText(decoded);
                 pushEvent('hook', 'unpack_text_decoder', {
                   api: 'TextDecoder.decode',
                   length: decoded.length,
                   preview: trunc(decoded, 1500),
+                  ...(full ? { fullText: full.text, fullTruncated: full.truncated } : {}),
                   stack,
                 });
               }
@@ -854,6 +877,7 @@
                 const urlStr = trunc(blobUrl, 200);
                 obj.text()
                   .then((txt) => {
+                    const full = takeUnpackFullText(txt);
                     pushEvent('hook', 'unpack_blob_url', {
                       api: 'URL.createObjectURL',
                       blobUrl: urlStr,
@@ -861,6 +885,7 @@
                       size,
                       length: txt.length,
                       preview: trunc(txt, 2000),
+                      ...(full ? { fullText: full.text, fullTruncated: full.truncated } : {}),
                       stack,
                     });
                   })
@@ -912,10 +937,12 @@
               if (DOM_INJECT_TAG_RE.test(html)) {
                 const stack = captureCallerStack(2);
                 if (!isInternalCall(stack) && allowDedupe(`dom_inject:${html.slice(0, 60)}:${stack[0] || ''}`, 5)) {
+                  const full = takeUnpackFullText(html);
                   pushEvent('hook', 'unpack_dom_inject', {
                     api: `document.${writeMethod}`,
                     length: html.length,
                     preview: trunc(html, 1200),
+                    ...(full ? { fullText: full.text, fullTruncated: full.truncated } : {}),
                     stack,
                   });
                 }
@@ -938,10 +965,12 @@
             if (DOM_INJECT_TAG_RE.test(html)) {
               const stack = captureCallerStack(2);
               if (!isInternalCall(stack) && allowDedupe(`dom_inject:${html.slice(0, 60)}:${stack[0] || ''}`, 5)) {
+                const full = takeUnpackFullText(html);
                 pushEvent('hook', 'unpack_dom_inject', {
                   api: 'insertAdjacentHTML',
                   length: html.length,
                   preview: trunc(html, 1200),
+                  ...(full ? { fullText: full.text, fullTruncated: full.truncated } : {}),
                   stack,
                 });
               }

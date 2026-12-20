@@ -152,7 +152,10 @@ export function generateSuggestedFilters({
   for (const dga of privacyIntel?.dgaDomains || []) {
     addRule(tier1, `||${dga.host}^$third-party`);
     if (dga.publisherPathPattern) {
-      addRule(tier1, `*${dga.publisherPathPattern}*$third-party`);
+      const pat = String(dga.publisherPathPattern);
+      if (!pat.includes(';') && pat !== '/' && !/(?:…|%E2%80%A6)/i.test(pat)) {
+        addRule(tier1, `*${pat}*$third-party`);
+      }
     }
   }
   for (const ex of privacyIntel?.idExfiltration || []) {
@@ -218,8 +221,16 @@ export function generateSuggestedFilters({
       continue;
     }
     try {
-      const u = new URL(root.scriptUrl);
-      if (u.pathname === '/' || /\.(?:html?|php|aspx?)$/i.test(u.pathname)) {
+      const rawScriptUrl = String(root.scriptUrl || '');
+      const u = new URL(rawScriptUrl);
+      const cleanPath = u.pathname.split(';')[0].replace(/:\d+(?::-?\d+)?$/, '');
+      if (
+        !cleanPath ||
+        cleanPath === '/' ||
+        /\.(?:html?|php|aspx?|css)$/i.test(cleanPath) ||
+        /(?:…|%E2%80%A6)/i.test(cleanPath) ||
+        (rawScriptUrl.endsWith('…') && !u.pathname.includes(';') && !u.search)
+      ) {
         continue;
       }
       if (getRegistrableDomain(u.hostname) === pageDomain) {
@@ -228,7 +239,7 @@ export function generateSuggestedFilters({
           continue;
         }
       }
-      const rule = `||${u.hostname}${u.pathname}$script,domain=${pageDomain}`;
+      const rule = `||${u.hostname}${cleanPath}$script,domain=${pageDomain}`;
       if (!emittedRules.has(rule)) {
         emittedRules.add(rule);
         tier2.push(

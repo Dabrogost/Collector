@@ -5,13 +5,24 @@ import {
   sanitizePathSegment,
   formatSessionTimestamp,
   mergeChildTargetEvents,
+  truncateString,
 } from '../shared/util.js';
 import { inferExtension } from '../shared/classify.js';
 import { buildHar } from '../shared/har.js';
 import { generateSummaryMarkdown } from '../shared/summary.js';
-import { analyzePrivacyAndTracking } from '../shared/privacy-intel.js';
+import { analyzePrivacyAndTracking, parseSetCookieEntries } from '../shared/privacy-intel.js';
 import { buildKillTree } from '../shared/kill-tree.js';
 import { generateSuggestedFilters } from '../shared/filter-gen.js';
+import { sanitizeBundleInput } from '../shared/sanitizer.js';
+import {
+  fnv64Hex,
+  inferUnpackedExtension,
+  extractGqlOperationNames,
+  extractDecodedTokens,
+  findSsaiAdManifestFiles,
+  buildTimelineEvents,
+  buildAgentIndex,
+} from '../shared/agent-index.js';
 import { loadFullSessionData, getSetting, setSetting, deleteSetting } from '../shared/db.js';
 
 const EXPORT_DIR_SETTING_KEY = 'exportDirHandle';
@@ -32,7 +43,7 @@ function deriveScriptSafeName(script) {
 
 /**
  * Pure bundle builder returning relative paths -> string | Uint8Array matching SPEC.md layout.
- * @param {{ session: object, requests?: object[], bodiesByHash?: Map<string, object>, scripts?: object[], events?: object[], initialHtml?: object | null, latestSnapshot?: object | null }} data
+ * @param {{ session: object, requests?: object[], bodiesByHash?: Map<string, object>, scripts?: object[], events?: object[], initialHtml?: object | null, latestSnapshot?: object | null, sanitize?: boolean }} data
  */
 export function buildBundleFiles({
   session,
@@ -42,40 +53,116 @@ export function buildBundleFiles({
   events = [],
   initialHtml = null,
   latestSnapshot = null,
+  sanitize = false,
 }) {
-  const effectiveHostname = session?.initialHostname || session?.hostname || 'unknown-host';
+  let effSession = session;
+  let effRequests = requests;
+  let effBodies = bodiesByHash;
+  let effScripts = scripts;
+  let effEvents = events;
+  let effInitialHtml = initialHtml;
+  let effSnapshot = latestSnapshot;
+  let redactedIdExfiltration = null;
+
+  if (sanitize) {
+    const rawPrivacyIntel = analyzePrivacyAndTracking({
+      session,
+      requests,
+      scripts,
+      events,
+      latestSnapshot,
+      bodiesByHash,
+    });
+    const sanitized = sanitizeBundleInput({
+      session,
+      requests,
+      bodiesByHash,
+      scripts,
+      events,
+      initialHtml,
+      latestSnapshot,
+      idExfiltration: rawPrivacyIntel.idExfiltration,
+    });
+    effSession = sanitized.session;
+    effRequests = sanitized.requests;
+    effBodies = sanitized.bodiesByHash;
+    effScripts = sanitized.scripts;
+    effEvents = sanitized.events;
+    effInitialHtml = sanitized.initialHtml;
+    effSnapshot = sanitized.latestSnapshot;
+    redactedIdExfiltration = sanitized.idExfiltration;
+  }
+
+  const effectiveHostname = effSession?.initialHostname || effSession?.hostname || 'unknown-host';
   const hostnameSegment = sanitizeHostname(effectiveHostname);
-  const timestampSegment = sanitizePathSegment(
-    formatSessionTimestamp(session?.startedAt || Date.now()),
+  const baseTimestamp = sanitizePathSegment(
+    formatSessionTimestamp(effSession?.startedAt || Date.now()),
   );
+  const timestampSegment = sanitize ? `${baseTimestamp}_sanitized` : baseTimestamp;
   const rootFolderName = `${hostnameSegment}/${timestampSegment}`;
 
   const files = new Map();
 
-  const wsEvents = events.filter((e) => e.kind === 'ws' || e.kind === 'sse');
-  const auditEvents = events.filter((e) => e.kind === 'audit');
-  const unpackedEvents = events.filter(
+  // Extract full runtime-unpacked payloads into deduplicated files and keep lightweight event records
+  const writtenUnpackedBlobs = new Map();
+  const unpackedBlobFiles = [];
+  const sanitizedEvents = effEvents.map((ev) => {
+    if (ev?.kind === 'hook' && typeof ev.data?.fullText === 'string' && ev.data.fullText.length > 0) {
+      const hex = fnv64Hex(ev.data.fullText);
+      const ext = inferUnpackedExtension(ev.data.fullText);
+      let blobPath = `runtime/unpacked-blobs/${hex.slice(0, 12)}.${ext}`;
+      if (writtenUnpackedBlobs.has(blobPath) && writtenUnpackedBlobs.get(blobPath) !== ev.data.fullText) {
+        blobPath = `runtime/unpacked-blobs/${hex}.${ext}`;
+      }
+      if (!writtenUnpackedBlobs.has(blobPath)) {
+        writtenUnpackedBlobs.set(blobPath, ev.data.fullText);
+        files.set(blobPath, ev.data.fullText);
+        unpackedBlobFiles.push({
+          file: blobPath,
+          api: ev.data?.api || ev.hookType || 'unpack',
+          length: ev.data.fullText.length,
+          truncated: Boolean(ev.data.fullTruncated),
+        });
+      }
+      const { fullText, fullTruncated, ...restData } = ev.data;
+      return { ...ev, data: { ...restData, blobFile: blobPath } };
+    }
+    return ev;
+  });
+
+  const wsEvents = sanitizedEvents.filter((e) => e.kind === 'ws' || e.kind === 'sse');
+  const auditEvents = sanitizedEvents.filter((e) => e.kind === 'audit');
+  const unpackedEvents = sanitizedEvents.filter(
     (e) => e.kind === 'hook' && (String(e.hookType || '').startsWith('unpack_') || e.hookType === 'worker_spawn'),
   );
-  const targetEvents = mergeChildTargetEvents(events);
+  const targetEvents = mergeChildTargetEvents(sanitizedEvents);
   const hasScreenshot = Boolean(
-    latestSnapshot?.screenshotHash && bodiesByHash.get(latestSnapshot.screenshotHash),
+    effSnapshot?.screenshotHash && effBodies.get(effSnapshot.screenshotHash),
   );
   const privacyIntel = analyzePrivacyAndTracking({
-    session,
-    requests,
-    scripts,
-    events,
-    latestSnapshot,
-    bodiesByHash,
+    session: effSession,
+    requests: effRequests,
+    scripts: effScripts,
+    events: sanitizedEvents,
+    latestSnapshot: effSnapshot,
+    bodiesByHash: effBodies,
   });
-  const killTree = buildKillTree({ session, requests, scripts, events, privacyIntel });
+  if (redactedIdExfiltration !== null) {
+    privacyIntel.idExfiltration = redactedIdExfiltration;
+  }
+  const killTree = buildKillTree({
+    session: effSession,
+    requests: effRequests,
+    scripts: effScripts,
+    events: sanitizedEvents,
+    privacyIntel,
+  });
   const suggestedRules = generateSuggestedFilters({
-    session,
-    requests,
-    scripts,
-    events,
-    latestSnapshot,
+    session: effSession,
+    requests: effRequests,
+    scripts: effScripts,
+    events: sanitizedEvents,
+    latestSnapshot: effSnapshot,
     privacyIntel,
     killTree,
   });
@@ -83,35 +170,79 @@ export function buildBundleFiles({
     (privacyIntel.domTracking?.pixels?.length || 0) +
     (privacyIntel.domTracking?.hiddenIframes?.length || 0);
 
+  const sortedRequests = [...effRequests].sort(
+    (a, b) => (a.wallTime || a.timestamp || 0) - (b.wallTime || b.timestamp || 0),
+  );
+
+  // Materialize network/bodies/* map first so requests.jsonl, decoded-tokens.jsonl, and timeline.jsonl can link exact bodyFile paths
+  const writtenBodyFiles = new Map(); // filename -> full hash (collision guard)
+  const bodyFileByHash = new Map(); // fullHash -> 'network/bodies/<filename>'
+  for (const req of sortedRequests) {
+    if (!req.bodyHash) continue;
+    const body = effBodies.get(req.bodyHash);
+    if (!body) continue;
+    if (!bodyFileByHash.has(req.bodyHash)) {
+      const ext = sanitizePathSegment(body.ext || inferExtension(req.mimeType, req.url), 10);
+      const prefix = req.bodyHash.slice(0, 12);
+      let filename = `${prefix}.${ext}`;
+      if (writtenBodyFiles.has(filename) && writtenBodyFiles.get(filename) !== req.bodyHash) {
+        filename = `${req.bodyHash.slice(0, 20)}.${ext}`;
+      }
+      writtenBodyFiles.set(filename, req.bodyHash);
+      const relPath = `network/bodies/${filename}`;
+      bodyFileByHash.set(req.bodyHash, relPath);
+      files.set(relPath, body.content);
+    }
+  }
+
+  const decodedTokens = extractDecodedTokens({
+    requests: sortedRequests,
+    bodiesByHash: effBodies,
+    bodyFileByHash,
+  });
+  const ssaiAdManifestFiles = findSsaiAdManifestFiles({
+    requests: sortedRequests,
+    bodiesByHash: effBodies,
+    bodyFileByHash,
+  });
+  const timelineEvents = buildTimelineEvents({
+    session: effSession,
+    requests: sortedRequests,
+    events: sanitizedEvents,
+    bodyFileByHash,
+    ssaiAdManifestSet: new Set(ssaiAdManifestFiles),
+  });
+
   // 1. meta.json
   const meta = {
-    id: session?.id || '',
-    url: session?.url || '',
-    title: session?.title || '',
+    id: effSession?.id || '',
+    url: effSession?.url || '',
+    title: effSession?.title || '',
     hostname: effectiveHostname,
-    initialUrl: session?.initialUrl || session?.url || '',
-    ...(session?.finalUrl && session.finalUrl !== (session?.initialUrl || session?.url)
-      ? { finalUrl: session.finalUrl, finalHostname: session.finalHostname || '' }
+    initialUrl: effSession?.initialUrl || effSession?.url || '',
+    ...(effSession?.finalUrl && effSession.finalUrl !== (effSession?.initialUrl || effSession?.url)
+      ? { finalUrl: effSession.finalUrl, finalHostname: effSession.finalHostname || '' }
       : {}),
-    ...(Array.isArray(session?.topNavigations) && session.topNavigations.length > 0
-      ? { topNavigations: session.topNavigations }
+    ...(Array.isArray(effSession?.topNavigations) && effSession.topNavigations.length > 0
+      ? { topNavigations: effSession.topNavigations }
       : {}),
-    startedAt: session?.startedAt || null,
-    startedAtIso: session?.startedAt ? new Date(session.startedAt).toISOString() : null,
-    endedAt: session?.endedAt || null,
-    endedAtIso: session?.endedAt ? new Date(session.endedAt).toISOString() : null,
-    status: session?.status || 'unknown',
-    detachReason: session?.detachReason || null,
-    viewport: latestSnapshot?.viewport || session?.viewport || null,
-    userAgent: session?.userAgent || '',
-    options: session?.options || {},
+    startedAt: effSession?.startedAt || null,
+    startedAtIso: effSession?.startedAt ? new Date(effSession.startedAt).toISOString() : null,
+    endedAt: effSession?.endedAt || null,
+    endedAtIso: effSession?.endedAt ? new Date(effSession.endedAt).toISOString() : null,
+    status: effSession?.status || 'unknown',
+    detachReason: effSession?.detachReason || null,
+    sanitized: Boolean(sanitize),
+    viewport: effSnapshot?.viewport || effSession?.viewport || null,
+    userAgent: effSession?.userAgent || '',
+    options: effSession?.options || {},
     counts: {
-      requests: requests.length,
-      thirdPartyRequests: requests.filter((r) => r.isThirdParty).length,
-      bodies: requests.filter((r) => Boolean(r.bodyHash)).length,
-      scripts: scripts.length,
-      consoleEvents: events.filter((e) => e.kind === 'console' || e.kind === 'exception').length,
-      mutationEvents: events.filter((e) => e.kind === 'mutation' || e.kind === 'hook').length,
+      requests: effRequests.length,
+      thirdPartyRequests: effRequests.filter((r) => r.isThirdParty).length,
+      bodies: effRequests.filter((r) => Boolean(r.bodyHash)).length,
+      scripts: effScripts.length,
+      consoleEvents: effEvents.filter((e) => e.kind === 'console' || e.kind === 'exception').length,
+      mutationEvents: effEvents.filter((e) => e.kind === 'mutation' || e.kind === 'hook').length,
       wsEvents: wsEvents.length,
       childTargets: targetEvents.length,
       auditEvents: auditEvents.length,
@@ -124,11 +255,14 @@ export function buildBundleFiles({
         (privacyIntel.ssaiManifests?.stitchedAdCount ?? 0) +
         (privacyIntel.ssaiManifests?.mafDisplayAdCount ?? 0),
       unpackedPayloads: privacyIntel.unpackedPayloads?.length ?? 0,
+      unpackedBlobs: unpackedBlobFiles.length,
+      decodedTokens: decodedTokens.length,
+      timelineEvents: timelineEvents.length,
       killTreeRoots: killTree.roots?.length ?? 0,
       idExfiltrations: privacyIntel.idExfiltration?.length ?? 0,
       trackingPixels: trackingPixelsCount,
       hasScreenshot,
-      snapshots: session?.counts?.snapshots ?? (latestSnapshot ? 1 : 0),
+      snapshots: effSession?.counts?.snapshots ?? (effSnapshot ? 1 : 0),
     },
   };
   files.set('meta.json', JSON.stringify(meta, null, 2));
@@ -136,46 +270,58 @@ export function buildBundleFiles({
   // 2. summary.md
   files.set(
     'summary.md',
-    generateSummaryMarkdown({ session, requests, scripts, events, latestSnapshot, privacyIntel, killTree }),
+    generateSummaryMarkdown({
+      session: effSession,
+      requests: effRequests,
+      scripts: effScripts,
+      events: sanitizedEvents,
+      latestSnapshot: effSnapshot,
+      bodiesByHash: effBodies,
+      privacyIntel,
+      killTree,
+    }),
   );
 
   // 3. dom/*
   files.set(
     'dom/initial.html',
-    initialHtml?.html ||
+    effInitialHtml?.html ||
       '<!-- Initial document HTML was not captured via network navigation. Use "Reload & Record" to capture from byte 0. -->\n',
   );
   files.set(
     'dom/rendered.html',
-    latestSnapshot?.renderedHtml ||
+    effSnapshot?.renderedHtml ||
       '<!-- Rendered DOM HTML was not captured. Take a DOM snapshot or stop a recording to capture rendered HTML. -->\n',
   );
-  files.set('dom/cdp-tree.json', JSON.stringify(latestSnapshot?.cdpTree ?? null));
-  files.set('dom/overlays.json', JSON.stringify(latestSnapshot?.overlays ?? { candidates: [] }, null, 2));
+  files.set('dom/cdp-tree.json', JSON.stringify(effSnapshot?.cdpTree ?? null));
+  files.set('dom/overlays.json', JSON.stringify(effSnapshot?.overlays ?? { candidates: [] }, null, 2));
 
-  const mutationAndHookEvents = events.filter((e) => e.kind === 'mutation' || e.kind === 'hook');
-  if (session?.options?.mainHooks || mutationAndHookEvents.length > 0) {
+  const mutationAndHookEvents = sanitizedEvents.filter((e) => e.kind === 'mutation' || e.kind === 'hook');
+  if (effSession?.options?.mainHooks || mutationAndHookEvents.length > 0) {
     const jsonl = mutationAndHookEvents.map((e) => JSON.stringify(e)).join('\n');
     files.set('dom/mutations.jsonl', jsonl ? `${jsonl}\n` : '');
   }
 
   if (hasScreenshot) {
-    const shotBody = bodiesByHash.get(latestSnapshot.screenshotHash);
-    const shotExt = sanitizePathSegment(latestSnapshot.screenshotExt || shotBody.ext || 'webp', 8);
+    const shotBody = effBodies.get(effSnapshot.screenshotHash);
+    const shotExt = sanitizePathSegment(effSnapshot.screenshotExt || shotBody.ext || 'webp', 8);
     files.set(`dom/screenshot.${shotExt}`, shotBody.content);
   }
 
   // 4. network/*
-  const har = buildHar({ session, requests, bodiesByHash });
+  const har = buildHar({ session: effSession, requests: effRequests, bodiesByHash: effBodies });
   files.set('network/requests.har', JSON.stringify(har, null, 2));
 
-  const sortedRequests = [...requests].sort(
-    (a, b) => (a.wallTime || a.timestamp || 0) - (b.wallTime || b.timestamp || 0),
-  );
   const requestsJsonl = sortedRequests
-    .map((r) =>
-      JSON.stringify({
+    .map((r) => {
+      const mergedHeaders = { ...(r.responseHeaders || {}), ...(r.responseHeadersExtra || {}) };
+      const setCookies = parseSetCookieEntries(mergedHeaders).map((c) => c.name);
+      const gqlOps = extractGqlOperationNames(r.postData);
+      const reqBodyPreview =
+        typeof r.postData === 'string' && r.postData.length > 0 ? truncateString(r.postData, 2048) : '';
+      return JSON.stringify({
         id: r.requestId || r.key || '',
+        ts: r.wallTime ? Math.round(r.wallTime * 1000) : (r.timestamp ?? null),
         url: r.url || '',
         method: r.method || 'GET',
         status: r.status ?? null,
@@ -188,14 +334,18 @@ export function buildBundleFiles({
         tags: Array.isArray(r.tags) ? r.tags : [],
         initiatorStack: r.initiator?.stack || [],
         bodyHash: r.bodyHash || null,
+        bodyFile: r.bodyHash ? (bodyFileByHash.get(r.bodyHash) || null) : null,
         hasPostData: Boolean(r.hasPostData || r.postData),
         postDataSize: r.postData ? r.postData.length : 0,
+        ...(reqBodyPreview ? { reqBodyPreview } : {}),
+        ...(gqlOps.length > 0 ? { gqlOps } : {}),
+        ...(setCookies.length > 0 ? { setCookies } : {}),
         targetSessionId: r.targetSessionId || null,
         remoteIPAddress: r.remoteIPAddress || '',
         securitySubject: r.securityDetails?.subjectName || null,
         redirectChainLength: Array.isArray(r.redirectChain) ? r.redirectChain.length : 0,
-      }),
-    )
+      });
+    })
     .join('\n');
   files.set('network/requests.jsonl', requestsJsonl ? `${requestsJsonl}\n` : '');
 
@@ -206,30 +356,12 @@ export function buildBundleFiles({
   files.set('network/kill-tree.json', JSON.stringify(killTree, null, 2));
   files.set('filters/suggested-rules.txt', suggestedRules);
 
-  // network/bodies/<sha256-prefix-12>.<ext>
-  const writtenBodyFiles = new Map(); // filename -> full hash (collision guard)
-  for (const req of sortedRequests) {
-    if (!req.bodyHash) continue;
-    const body = bodiesByHash.get(req.bodyHash);
-    if (!body) continue;
-    const ext = sanitizePathSegment(body.ext || inferExtension(req.mimeType, req.url), 10);
-    const prefix = req.bodyHash.slice(0, 12);
-    let filename = `${prefix}.${ext}`;
-    if (writtenBodyFiles.has(filename) && writtenBodyFiles.get(filename) !== req.bodyHash) {
-      filename = `${req.bodyHash.slice(0, 20)}.${ext}`;
-    }
-    if (!writtenBodyFiles.has(filename)) {
-      writtenBodyFiles.set(filename, req.bodyHash);
-      files.set(`network/bodies/${filename}`, body.content);
-    }
-  }
-
   // 5. scripts/*
   const scriptFileByHash = new Map();
   const usedScriptFilenames = new Set();
   const scriptIndex = [];
 
-  for (const sc of scripts) {
+  for (const sc of effScripts) {
     let filename = scriptFileByHash.get(sc.hash);
     if (!filename) {
       const prefix = (sc.hash || '000000000000').slice(0, 12);
@@ -243,7 +375,7 @@ export function buildBundleFiles({
       filename = candidate;
       scriptFileByHash.set(sc.hash, filename);
 
-      const body = sc.hash ? bodiesByHash.get(sc.hash) : null;
+      const body = sc.hash ? effBodies.get(sc.hash) : null;
       if (body && body.content !== undefined) {
         files.set(`scripts/${filename}`, body.content);
       }
@@ -268,20 +400,20 @@ export function buildBundleFiles({
   files.set('scripts/index.json', JSON.stringify(scriptIndex, null, 2));
 
   // 6. runtime/*
-  const consoleEvents = events.filter((e) => e.kind === 'console' || e.kind === 'exception');
+  const consoleEvents = sanitizedEvents.filter((e) => e.kind === 'console' || e.kind === 'exception');
   const consoleJsonl = consoleEvents.map((e) => JSON.stringify(e)).join('\n');
   files.set('runtime/console.jsonl', consoleJsonl ? `${consoleJsonl}\n` : '');
-  files.set('runtime/globals.json', JSON.stringify(latestSnapshot?.globals ?? { count: 0, globals: [] }, null, 2));
+  files.set('runtime/globals.json', JSON.stringify(effSnapshot?.globals ?? { count: 0, globals: [] }, null, 2));
   files.set(
     'runtime/storage.json',
-    JSON.stringify(latestSnapshot?.storage ?? { cookies: [], localStorage: {}, sessionStorage: {} }, null, 2),
+    JSON.stringify(effSnapshot?.storage ?? { cookies: [], localStorage: {}, sessionStorage: {} }, null, 2),
   );
   if (targetEvents.length > 0) {
     files.set('runtime/targets.json', JSON.stringify(targetEvents, null, 2));
   }
   files.set('runtime/privacy-intel.json', JSON.stringify(privacyIntel, null, 2));
-  if (latestSnapshot?.adtech) {
-    files.set('runtime/adtech.json', JSON.stringify(latestSnapshot.adtech, null, 2));
+  if (effSnapshot?.adtech) {
+    files.set('runtime/adtech.json', JSON.stringify(effSnapshot.adtech, null, 2));
   }
   if (auditEvents.length > 0) {
     const auditsJsonl = auditEvents.map((e) => JSON.stringify(e)).join('\n');
@@ -291,6 +423,25 @@ export function buildBundleFiles({
     const unpackedJsonl = unpackedEvents.map((e) => JSON.stringify(e)).join('\n');
     files.set('runtime/unpacked.jsonl', `${unpackedJsonl}\n`);
   }
+  if (decodedTokens.length > 0) {
+    const tokensJsonl = decodedTokens.map((t) => JSON.stringify(t)).join('\n');
+    files.set('runtime/decoded-tokens.jsonl', `${tokensJsonl}\n`);
+  }
+  if (timelineEvents.length > 0) {
+    const timelineJsonl = timelineEvents.map((ev) => JSON.stringify(ev)).join('\n');
+    files.set('runtime/timeline.jsonl', `${timelineJsonl}\n`);
+  }
+
+  // Root-level INDEX.json built last so exact byte/line counts cover every exported file
+  const agentIndex = buildAgentIndex({
+    session: effSession,
+    files,
+    killTree,
+    privacyIntel,
+    ssaiAdManifestFiles,
+    unpackedBlobFiles,
+  });
+  files.set('INDEX.json', JSON.stringify(agentIndex, null, 2));
 
   return {
     rootFolderName,
@@ -345,7 +496,7 @@ async function writeBundleFileToDir(rootDirHandle, relativePath, data) {
  * Export a saved session directly into `<pickedRoot>/<hostname>/<timestamp>/...`.
  * Must be called from the Side Panel context.
  */
-export async function exportSessionToFolder(sessionId) {
+export async function exportSessionToFolder(sessionId, { sanitize = false } = {}) {
   let handle = await getSavedExportDirectory();
   if (!handle) {
     handle = await pickExportDirectory();
@@ -358,7 +509,10 @@ export async function exportSessionToFolder(sessionId) {
     }
 
     const fullData = await loadFullSessionData(sessionId);
-    const { hostnameSegment, timestampSegment, files, rootFolderName } = buildBundleFiles(fullData);
+    const { hostnameSegment, timestampSegment, files, rootFolderName } = buildBundleFiles({
+      ...fullData,
+      sanitize,
+    });
 
     const hostDir = await handle.getDirectoryHandle(hostnameSegment, { create: true });
     const sessionDir = await hostDir.getDirectoryHandle(timestampSegment, { create: true });
@@ -384,9 +538,12 @@ export async function exportSessionToFolder(sessionId) {
 /**
  * Fallback ZIP export using fflate.zipSync inside Side Panel context (Guardrail 4).
  */
-export async function exportSessionToZip(sessionId) {
+export async function exportSessionToZip(sessionId, { sanitize = false } = {}) {
   const fullData = await loadFullSessionData(sessionId);
-  const { rootFolderName, hostnameSegment, timestampSegment, files } = buildBundleFiles(fullData);
+  const { rootFolderName, hostnameSegment, timestampSegment, files } = buildBundleFiles({
+    ...fullData,
+    sanitize,
+  });
 
   const zipInput = {};
   for (const [relPath, content] of files.entries()) {

@@ -107,7 +107,9 @@ describe('injected page expressions & main-hooks.js', () => {
     ls.setItem('_uid', 'token_1234567890');
 
     // Runtime unpacking hooks: atob, Blob URL, Worker, insertAdjacentHTML
-    const secretPayload = 'window.__cfg={endpoint:"https://7.athwartwhoafat.com/player/site.example/"};';
+    const secretPayload =
+      'window.__cfg={endpoint:"https://7.athwartwhoafat.com/player/site.example/"};' +
+      '/*pad*/'.repeat(45);
     sandbox.atob(Buffer.from(secretPayload, 'utf8').toString('base64'));
     sandbox.URL.createObjectURL(new FakeBlob('self.onmessage = () => "worker payload";'));
     new sandbox.Worker('blob:https://site.example/9999-1111');
@@ -130,6 +132,9 @@ describe('injected page expressions & main-hooks.js', () => {
     assert.ok(types.includes('worker_spawn'));
     assert.ok(types.includes('unpack_dom_inject'));
     assert.ok(types.includes('unpack_blob_url'));
+    const atobEv = drained.events.find((e) => e.type === 'unpack_atob');
+    assert.equal(atobEv.data.fullText, secretPayload);
+    assert.equal(atobEv.data.fullTruncated, false);
     assert.match(drained.events[0].data.stack[0], /https:\/\/tracker\.example\/fp\.js:42:10/);
     assert.equal(drained.events[1].data.area, 'localStorage');
     assert.equal(drained.events[1].data.key, '_uid');

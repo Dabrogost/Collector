@@ -92,6 +92,10 @@
           <label for="opt-max-body-mb">Max body size (MB)</label>
           <input id="opt-max-body-mb" type="number" min="1" max="50" step="1" value="3">
         </div>
+        <label class="checkbox-row" for="opt-sanitize-export">
+          <input id="opt-sanitize-export" type="checkbox">
+          <span>Sanitize / Redact for sharing <small>(export only; keeps raw session intact)</small></span>
+        </label>
         <div class="folder-row">
           <button id="btn-pick-folder" type="button" class="btn btn-sm">Pick Export Folder</button>
           <span id="export-folder-label" class="folder-label">None selected (ZIP fallback ready)</span>

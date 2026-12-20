@@ -32,6 +32,7 @@ const el = {
   optCaptureScreenshot: document.getElementById('opt-capture-screenshot'),
   optAttachTargets: document.getElementById('opt-attach-targets'),
   optMaxBodyMb: document.getElementById('opt-max-body-mb'),
+  optSanitizeExport: document.getElementById('opt-sanitize-export'),
   btnPickFolder: document.getElementById('btn-pick-folder'),
   exportFolderLabel: document.getElementById('export-folder-label'),
   activityLog: document.getElementById('activity-log'),
@@ -88,6 +89,7 @@ function readOptionsFromDom() {
     captureScreenshot: Boolean(el.optCaptureScreenshot.checked),
     attachChildTargets: Boolean(el.optAttachTargets.checked),
     maxBodyMb: clamped,
+    sanitizeExport: Boolean(el.optSanitizeExport.checked),
   };
 }
 
@@ -104,6 +106,7 @@ async function loadOptionsFromDb() {
     el.optAttachTargets.checked = saved.attachChildTargets !== false;
     const clamped = Math.min(50, Math.max(1, Number(saved.maxBodyMb) || 3));
     el.optMaxBodyMb.value = String(clamped);
+    el.optSanitizeExport.checked = Boolean(saved.sanitizeExport);
   }
 }
 
@@ -241,9 +244,12 @@ async function refreshSessions() {
         hideError();
         btnFolder.disabled = true;
         try {
-          const info = await exportSessionToFolder(sess.id);
+          const sanitize = Boolean(el.optSanitizeExport.checked);
+          const info = await exportSessionToFolder(sess.id, { sanitize });
           await refreshFolderLabel();
-          appendLog(`Exported ${info.fileCount} files to ${info.folderName}/${info.relativePath}`);
+          appendLog(
+            `Exported ${info.fileCount} files${sanitize ? ' (sanitized)' : ''} to ${info.folderName}/${info.relativePath}`,
+          );
         } catch (err) {
           showError(err.message);
           appendLog(`Folder export failed: ${err.message}`, 'error');
@@ -261,8 +267,9 @@ async function refreshSessions() {
         hideError();
         btnZip.disabled = true;
         try {
-          const info = await exportSessionToZip(sess.id);
-          appendLog(`Downloaded ${info.filename} (${info.fileCount} files)`);
+          const sanitize = Boolean(el.optSanitizeExport.checked);
+          const info = await exportSessionToZip(sess.id, { sanitize });
+          appendLog(`Downloaded ${info.filename} (${info.fileCount} files${sanitize ? ', sanitized' : ''})`);
         } catch (err) {
           showError(err.message);
           appendLog(`ZIP export failed: ${err.message}`, 'error');
@@ -384,6 +391,7 @@ el.optSkipBinary.addEventListener('change', saveOptionsToDb);
 el.optCaptureScreenshot.addEventListener('change', saveOptionsToDb);
 el.optAttachTargets.addEventListener('change', saveOptionsToDb);
 el.optMaxBodyMb.addEventListener('change', saveOptionsToDb);
+el.optSanitizeExport.addEventListener('change', saveOptionsToDb);
 
 el.btnPickFolder.addEventListener('click', async () => {
   hideError();

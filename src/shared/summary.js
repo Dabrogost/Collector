@@ -176,6 +176,9 @@ export function generateSummaryMarkdown({
   lines.push(`- **Ended:** ${session?.endedAt ? new Date(session.endedAt).toISOString() : 'N/A'}`);
   lines.push(`- **Duration:** ${durationMs ? formatDuration(durationMs) : 'N/A'}`);
   lines.push(`- **Status:** ${session?.status || 'unknown'}${session?.detachReason ? ` (${session.detachReason})` : ''}`);
+  if (session?.sanitized) {
+    lines.push('- **Sanitized for Sharing:** Yes (cookies, auth headers, storage values, JWTs, emails, extension IDs, and screenshot redacted)');
+  }
   const failureSummaryParts = [];
   if (blockedByClientReqs.length > 0) failureSummaryParts.push(`${blockedByClientReqs.length} blocked by client`);
   if (otherFailedCount > 0) failureSummaryParts.push(`${otherFailedCount} other failed`);

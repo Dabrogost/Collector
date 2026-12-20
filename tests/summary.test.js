@@ -150,6 +150,7 @@ describe('summary.js & bundle layout', () => {
     assert.ok(bundle.rootFolderName.startsWith('video.example.com/'));
 
     const expectedPaths = [
+      'INDEX.json',
       'meta.json',
       'summary.md',
       'dom/initial.html',
@@ -180,6 +181,7 @@ describe('summary.js & bundle layout', () => {
     assert.equal(reqLines.length, 3);
     assert.deepEqual(Object.keys(reqLines[0]), [
       'id',
+      'ts',
       'url',
       'method',
       'status',
@@ -192,6 +194,7 @@ describe('summary.js & bundle layout', () => {
       'tags',
       'initiatorStack',
       'bodyHash',
+      'bodyFile',
       'hasPostData',
       'postDataSize',
       'targetSessionId',

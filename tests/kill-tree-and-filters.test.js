@@ -417,4 +417,72 @@ describe('kill-tree.js & filter-gen.js', () => {
     assert.match(rules, /catflix\.mov##div\.adblock-wall-backdrop/);
     assert.match(rules, /catflix\.mov##header\.sticky-ad-banner/);
   });
+
+  it('strips matrix params and skips truncated ellipsis, inline HTML:line:col, and CSS paths in Tier 1/2 rules', () => {
+    const rules = generateSuggestedFilters({
+      session: { hostname: 'www.yahoo.com', initialHostname: 'www.yahoo.com', url: 'https://www.yahoo.com/' },
+      privacyIntel: {
+        dgaDomains: [
+          {
+            host: 'ad.doubleclick.net',
+            score: 70,
+            publisherPathPattern: '/ddm/adj/N1234/B5678;dc_ver=1;dvs13=www.yahoo.com/',
+          },
+          {
+            host: '7.athwartwhoafat.com',
+            score: 85,
+            publisherPathPattern: '/player/www.yahoo.com/',
+          },
+        ],
+      },
+      killTree: {
+        roots: [
+          {
+            scriptUrl: 'https://ad.doubleclick.net/ddm/adj/N1234.yahoo/B5678;dc_ver=1;dvs1=abcdef…',
+            safeToBlockHint: 'high',
+            totalDownstreamRequests: 10,
+            adOrBlockedRequests: 5,
+            redirectSyncChains: 0,
+            fingerprintingCalls: 0,
+            spawnedDomains: ['ad.doubleclick.net'],
+          },
+          {
+            scriptUrl: 'https://cdn.adtech.example/very/long/truncated/path%E2%80%A6',
+            safeToBlockHint: 'high',
+            totalDownstreamRequests: 10,
+            adOrBlockedRequests: 5,
+            redirectSyncChains: 0,
+            fingerprintingCalls: 0,
+            spawnedDomains: ['cdn.adtech.example'],
+          },
+          {
+            scriptUrl: 'https://abc123.safeframe.googlesyndication.com/safeframe/1-0-46/html/container.html:17:-11773',
+            safeToBlockHint: 'high',
+            totalDownstreamRequests: 6,
+            adOrBlockedRequests: 4,
+            redirectSyncChains: 0,
+            fingerprintingCalls: 0,
+            spawnedDomains: ['safeframe.googlesyndication.com'],
+          },
+          {
+            scriptUrl: 'https://cdn.example.net/static/css/199.e51372ddc5.css',
+            safeToBlockHint: 'high',
+            totalDownstreamRequests: 5,
+            adOrBlockedRequests: 3,
+            redirectSyncChains: 0,
+            fingerprintingCalls: 0,
+            spawnedDomains: ['cdn.example.net'],
+          },
+        ],
+      },
+    });
+
+    assert.match(rules, /\*\/player\/www\.yahoo\.com\/\*\$third-party/);
+    assert.doesNotMatch(rules, /\*\/ddm\/adj\/N1234/);
+    assert.match(rules, /\|\|ad\.doubleclick\.net\/ddm\/adj\/N1234\.yahoo\/B5678\$script,domain=yahoo\.com/);
+    assert.doesNotMatch(rules, /%E2%80%A6|dc_ver=|…/);
+    assert.doesNotMatch(rules, /cdn\.adtech\.example/);
+    assert.doesNotMatch(rules, /container\.html/);
+    assert.doesNotMatch(rules, /199\.e51372ddc5\.css/);
+  });
 });
