@@ -22,6 +22,7 @@ import {
   findSsaiAdManifestFiles,
   buildTimelineEvents,
   buildAgentIndex,
+  buildBundleReadme,
 } from '../shared/agent-index.js';
 import { loadFullSessionData, getSetting, setSetting, deleteSetting } from '../shared/db.js';
 
@@ -431,6 +432,9 @@ export function buildBundleFiles({
     const timelineJsonl = timelineEvents.map((ev) => JSON.stringify(ev)).join('\n');
     files.set('runtime/timeline.jsonl', `${timelineJsonl}\n`);
   }
+
+  // Root-level README.md pointing humans and agents straight to INDEX.json
+  files.set('README.md', buildBundleReadme({ session: effSession, sanitized: Boolean(sanitize) }));
 
   // Root-level INDEX.json built last so exact byte/line counts cover every exported file
   const agentIndex = buildAgentIndex({

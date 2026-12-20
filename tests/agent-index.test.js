@@ -289,9 +289,13 @@ describe('agent-index.js & AI exploration bundle artifacts', () => {
     assert.ok(!timeline.some((e) => e.kind === 'req' && String(e.url).includes('avatar.png')));
     assert.ok(!timeline.some((e) => e.kind === 'req' && String(e.url).includes('chunk1.ts')));
 
-    // 5. Root INDEX.json
+    // 5. Root README.md & INDEX.json
+    assert.ok(bundle.files.has('README.md'));
+    assert.match(bundle.files.get('README.md'), /Start with `INDEX\.json`\./);
     assert.ok(bundle.files.has('INDEX.json'));
     const index = JSON.parse(bundle.files.get('INDEX.json'));
+    const readmeEntry = index.files.find((f) => f.path === 'README.md');
+    assert.ok(readmeEntry && readmeEntry.lines > 0 && readmeEntry.bytes > 0);
     assert.equal(index.schemaVersion, 1);
     assert.equal(index.quickStart.decodedTokens, 'runtime/decoded-tokens.jsonl');
     assert.equal(index.quickStart.chronologicalTimeline, 'runtime/timeline.jsonl');

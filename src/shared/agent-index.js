@@ -435,3 +435,34 @@ export function buildAgentIndex({
     },
   };
 }
+
+/**
+ * Generate a short root README.md pointing humans and AI agents straight to INDEX.json.
+ */
+export function buildBundleReadme({ session = null, sanitized = false } = {}) {
+  const host = session?.initialHostname || session?.hostname || 'unknown-host';
+  const lines = [
+    `# Capture Bundle: ${host}`,
+    '',
+    'Start with `INDEX.json`.',
+    '',
+    'It maps every file in this bundle with byte/line counts, collection totals, and direct pointers to high-signal findings.',
+  ];
+  if (sanitized) {
+    lines.push('');
+    lines.push('This export is **sanitized for sharing** (cookies, auth headers, storage values, JWTs/JWEs, emails, extension IDs, sensitive query params, audit URLs, and screenshot redacted).');
+  }
+  lines.push(
+    '',
+    '## Key Entry Points',
+    '- `INDEX.json` - Machine-readable manifest and quick-start index',
+    '- `summary.md` - Human-readable RE and ad-block report',
+    '- `filters/suggested-rules.txt` - Generated 4-tier uBlock Origin / AdGuard filter rules',
+    '- `network/kill-tree.json` - Root-cause script dependency graph',
+    '- `runtime/privacy-intel.json` - Fingerprinting, tracking, DGA, and SSAI intelligence',
+    '- `runtime/timeline.jsonl` - Unified chronological event timeline',
+    '- `network/requests.jsonl` - Enriched per-request index with `bodyFile`, `gqlOps`, and `setCookies`',
+    '',
+  );
+  return lines.join('\n');
+}

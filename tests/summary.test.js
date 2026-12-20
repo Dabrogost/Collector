@@ -151,6 +151,7 @@ describe('summary.js & bundle layout', () => {
 
     const expectedPaths = [
       'INDEX.json',
+      'README.md',
       'meta.json',
       'summary.md',
       'dom/initial.html',

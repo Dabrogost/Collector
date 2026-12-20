@@ -333,9 +333,11 @@ describe('sanitizer.js & sanitized bundle export', () => {
     assert.equal(meta.counts.hasScreenshot, false);
     assert.equal(bundle.files.has('dom/screenshot.webp'), false);
 
-    // summary.md marks bundle as sanitized
+    // summary.md and README.md mark bundle as sanitized
     const summaryMd = bundle.files.get('summary.md');
     assert.match(summaryMd, /\*\*Sanitized for Sharing:\*\* Yes/);
+    assert.match(bundle.files.get('README.md'), /Start with `INDEX\.json`\./);
+    assert.match(bundle.files.get('README.md'), /sanitized for sharing/i);
     assert.doesNotMatch(summaryMd, /topsecret_url_tok/);
     assert.doesNotMatch(summaryMd, new RegExp(exfilToken));
 
