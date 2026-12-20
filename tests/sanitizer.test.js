@@ -187,6 +187,17 @@ describe('sanitizer.js & sanitized bundle export', () => {
         isThirdParty: true,
         wallTime: 1765800004,
       },
+      {
+        requestId: 'r5',
+        url: 'https://vod.provider.plex.tv/ad',
+        method: 'GET',
+        status: 200,
+        resourceType: 'Fetch',
+        mimeType: 'application/xml',
+        isThirdParty: true,
+        wallTime: 1765800005,
+        bodyHash: 'hash_xml_1',
+      },
     ];
 
     const bodiesByHash = new Map([
@@ -196,8 +207,21 @@ describe('sanitizer.js & sanitized bundle export', () => {
           ext: 'json',
           content: JSON.stringify({
             user: { email: 'user@yahoo.com', displayName: 'RealUserName', jwt: secretJwt },
+            beaconUrl: 'https://track.example.com/e?device_id=json_dev_999&ok=1',
             ok: true,
           }),
+        },
+      ],
+      [
+        'hash_xml_1',
+        {
+          ext: 'xml',
+          content: [
+            '<VAST version="3.0">',
+            '  <Error><![CDATA[https://vod.provider.plex.tv/ad/err?code=[ERRORCODE]&userId=919300845&msToken=xml_tok_777]]></Error>',
+            '  <Impression>https://track.example.com/p?keep=1&amp;external_user_id=xml_ext_888</Impression>',
+            '</VAST>',
+          ].join('\n'),
         },
       ],
       ['hash_m3u8_1', { ext: 'm3u8', content: manifestText }],
@@ -428,7 +452,22 @@ describe('sanitizer.js & sanitized bundle export', () => {
     assert.match(auditRecord.summary, /gdpr=0/);
     assert.match(auditRecord.details.blockedURL, /device_id=\[REDACTED\]/);
 
-    // Check every exported text file for leaked raw secrets / JWTs / JWEs / audit URL IDs / bank cookies / emails
+    // Embedded URLs inside XML CDATA, &amp;-encoded XML, and JSON bodies are scrubbed cleanly
+    const xmlBody = bundle.files.get('network/bodies/hash_xml_1.xml');
+    assert.ok(xmlBody);
+    assert.match(
+      xmlBody,
+      /<!\[CDATA\[https:\/\/vod\.provider\.plex\.tv\/ad\/err\?code=\[ERRORCODE\]&userId=\[REDACTED\]&msToken=\[REDACTED\]\]\]>/,
+    );
+    assert.match(
+      xmlBody,
+      /<Impression>https:\/\/track\.example\.com\/p\?keep=1&amp;external_user_id=\[REDACTED\]<\/Impression>/,
+    );
+    const jsonBody = bundle.files.get('network/bodies/hash_json_1.json');
+    assert.ok(jsonBody);
+    assert.match(jsonBody, /device_id=\[REDACTED\]&ok=1/);
+
+    // Check every exported text file for leaked raw secrets / JWTs / JWEs / audit URL IDs / body URLs / bank cookies / emails
     const forbidden = [
       'raw_cookie_b',
       'set_cookie_secret_val',
@@ -454,6 +493,10 @@ describe('sanitizer.js & sanitized bundle export', () => {
       'audit_ext_secret',
       'audit_ms_secret',
       'audit_dev_secret',
+      '919300845',
+      'xml_tok_777',
+      'xml_ext_888',
+      'json_dev_999',
       'RealUserName',
       'leak@js.org',
       'unpack@example.com',

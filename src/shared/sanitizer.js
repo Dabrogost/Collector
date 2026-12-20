@@ -401,7 +401,7 @@ function sanitizeRequest(req, exfilTokens) {
   if (req.responseHeaders) out.responseHeaders = sanitizeHeaders(req.responseHeaders);
   if (req.responseHeadersExtra) out.responseHeadersExtra = sanitizeHeaders(req.responseHeadersExtra);
   if (typeof req.postData === 'string') {
-    out.postData = scrubExfilTokens(redactSensitiveText(req.postData), exfilTokens);
+    out.postData = scrubExfilTokens(redactSensitiveText(scrubUrlsInText(req.postData, exfilTokens)), exfilTokens);
   }
   if (req.initiator) out.initiator = sanitizeInitiator(req.initiator);
   if (Array.isArray(req.redirectChain)) {
@@ -436,9 +436,25 @@ function sanitizeStackArray(stack) {
 
 function scrubUrlsInText(text, exfilTokens) {
   if (typeof text !== 'string' || !text) return text;
-  return text.replace(/https?:\/\/[^\s|"'<>]+/gi, (match) =>
-    scrubExfilTokens(sanitizeUrl(match), exfilTokens),
-  );
+  return text.replace(/https?:\/\/(?:(?!\]\]>)[^\s|"'<>\\])+/gi, (match) => {
+    if (!match.includes('?')) {
+      return scrubExfilTokens(match, exfilTokens);
+    }
+    const hasHtmlAmp = match.includes('&amp;');
+    const decoded = hasHtmlAmp ? match.replace(/&amp;/g, '&') : match;
+    const cleaned = sanitizeUrl(decoded);
+    if (cleaned === decoded) {
+      return scrubExfilTokens(match, exfilTokens);
+    }
+    let restored = cleaned;
+    if (decoded.includes('[')) {
+      restored = restored.replace(/%5B([A-Z0-9_]+)%5D/g, '[$1]');
+    }
+    if (hasHtmlAmp) {
+      restored = restored.replace(/&/g, '&amp;');
+    }
+    return scrubExfilTokens(restored, exfilTokens);
+  });
 }
 
 function sanitizeAuditDetails(details, exfilTokens) {
@@ -608,7 +624,7 @@ function cookieMatchesObservedHosts(rawDomain, observedHosts) {
   return observedHosts.has(dom);
 }
 
-function sanitizeSnapshot(snapshot, session, requests) {
+function sanitizeSnapshot(snapshot, session, requests, exfilTokens) {
   if (!snapshot || typeof snapshot !== 'object') return snapshot;
   const out = {
     ...snapshot,
@@ -616,7 +632,10 @@ function sanitizeSnapshot(snapshot, session, requests) {
   };
 
   if (typeof snapshot.renderedHtml === 'string') {
-    out.renderedHtml = redactSensitiveText(snapshot.renderedHtml);
+    out.renderedHtml = scrubExfilTokens(
+      redactSensitiveText(scrubUrlsInText(snapshot.renderedHtml, exfilTokens)),
+      exfilTokens,
+    );
   }
   if (snapshot.cdpTree !== undefined && snapshot.cdpTree !== null) {
     out.cdpTree = sanitizeJsonStringsDeep(snapshot.cdpTree);
@@ -661,7 +680,7 @@ function sanitizeSnapshot(snapshot, session, requests) {
   return out;
 }
 
-function sanitizeBodiesMap(bodiesByHash) {
+function sanitizeBodiesMap(bodiesByHash, exfilTokens) {
   const out = new Map();
   if (!(bodiesByHash instanceof Map)) return out;
   for (const [hash, body] of bodiesByHash.entries()) {
@@ -673,7 +692,10 @@ function sanitizeBodiesMap(bodiesByHash) {
     if (typeof body.content === 'string') {
       let scrubbed = body.content;
       if (FULL_SCRUB_EXTS.has(ext)) {
-        scrubbed = redactSensitiveText(body.content);
+        scrubbed = scrubExfilTokens(
+          redactSensitiveText(scrubUrlsInText(body.content, exfilTokens)),
+          exfilTokens,
+        );
       } else if (LIGHT_SCRUB_EXTS.has(ext)) {
         scrubbed = scrubLightText(body.content);
       }
@@ -726,7 +748,7 @@ export function sanitizeBundleInput({
   const sanitizedRequests = Array.isArray(requests)
     ? requests.map((req) => sanitizeRequest(req, exfilTokens))
     : [];
-  const sanitizedBodies = sanitizeBodiesMap(bodiesByHash);
+  const sanitizedBodies = sanitizeBodiesMap(bodiesByHash, exfilTokens);
   const sanitizedScripts = Array.isArray(scripts)
     ? scripts.map((sc) =>
         sc && typeof sc === 'object'
@@ -744,10 +766,17 @@ export function sanitizeBundleInput({
   const sanitizedInitialHtml = initialHtml
     ? {
         ...initialHtml,
-        ...(typeof initialHtml.html === 'string' ? { html: redactSensitiveText(initialHtml.html) } : {}),
+        ...(typeof initialHtml.html === 'string'
+          ? {
+              html: scrubExfilTokens(
+                redactSensitiveText(scrubUrlsInText(initialHtml.html, exfilTokens)),
+                exfilTokens,
+              ),
+            }
+          : {}),
       }
     : null;
-  const sanitizedSnapshot = sanitizeSnapshot(latestSnapshot, session, requests);
+  const sanitizedSnapshot = sanitizeSnapshot(latestSnapshot, session, requests, exfilTokens);
   const sanitizedIdExfiltration = Array.isArray(idExfiltration)
     ? idExfiltration.map((entry) => ({
         ...entry,
