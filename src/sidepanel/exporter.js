@@ -10,7 +10,11 @@ import {
 import { inferExtension } from '../shared/classify.js';
 import { buildHar } from '../shared/har.js';
 import { generateSummaryMarkdown } from '../shared/summary.js';
-import { analyzePrivacyAndTracking, parseSetCookieEntries } from '../shared/privacy-intel.js';
+import {
+  analyzePrivacyAndTracking,
+  parseSetCookieEntries,
+  extractCallerScriptFromStack,
+} from '../shared/privacy-intel.js';
 import { buildKillTree } from '../shared/kill-tree.js';
 import { generateSuggestedFilters } from '../shared/filter-gen.js';
 import { sanitizeBundleInput } from '../shared/sanitizer.js';
@@ -123,6 +127,7 @@ export function buildBundleFiles({
           api: ev.data?.api || ev.hookType || 'unpack',
           length: ev.data.fullText.length,
           truncated: Boolean(ev.data.fullTruncated),
+          ...(ev.data?.stack ? { caller: extractCallerScriptFromStack(ev.data.stack) || '' } : {}),
         });
       }
       const { fullText, fullTruncated, ...restData } = ev.data;
@@ -439,6 +444,7 @@ export function buildBundleFiles({
   // Root-level INDEX.json built last so exact byte/line counts cover every exported file
   const agentIndex = buildAgentIndex({
     session: effSession,
+    requests: sortedRequests,
     files,
     killTree,
     privacyIntel,

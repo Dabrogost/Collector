@@ -343,12 +343,126 @@ export function buildTimelineEvents({
   return timeline.slice(0, 2500);
 }
 
+const HIGH_PRIORITY_BLOCKED_TYPES = new Set(['Script', 'Fetch', 'XHR', 'Document']);
+
+function isWrapperUrl(url) {
+  const s = String(url || '');
+  return !s || s.startsWith('chrome-extension://') || s.startsWith('__devtools_re_collector_internal__');
+}
+
+function formatInitiatorFrame(frame) {
+  if (!frame?.url) return '';
+  const hasLine = typeof frame.lineNumber === 'number' && Number.isFinite(frame.lineNumber);
+  const hasCol = typeof frame.columnNumber === 'number' && Number.isFinite(frame.columnNumber);
+  if (!hasLine) return frame.url;
+  return `${frame.url}:${frame.lineNumber}${hasCol ? `:${frame.columnNumber}` : ''}`;
+}
+
+function pickBestBlockedInitiator(req) {
+  const init = req?.initiator;
+  if (!init) return 'other';
+  const stack = Array.isArray(init.stack) ? init.stack : [];
+  for (const frame of stack) {
+    if (frame?.url && !isWrapperUrl(frame.url)) return formatInitiatorFrame(frame);
+  }
+  if (init.url && !isWrapperUrl(init.url)) {
+    return formatInitiatorFrame(init);
+  }
+  for (const frame of stack) {
+    if (frame?.url && !String(frame.url).startsWith('__devtools_re_collector_internal__')) {
+      return formatInitiatorFrame(frame);
+    }
+  }
+  if (init.url && !String(init.url).startsWith('__devtools_re_collector_internal__')) {
+    return formatInitiatorFrame(init);
+  }
+  return init.type || 'other';
+}
+
+function buildBlockedRequestsHighlights(requests) {
+  const dedup = new Map();
+  for (const r of requests || []) {
+    if (!r?.failed) continue;
+    const errorText = String(r.errorText || r.blockedReason || '');
+    const isClientBlocked =
+      Boolean(r.blockedReason) || /ERR_BLOCKED_BY_CLIENT|ERR_BLOCKED_BY_RESPONSE/i.test(errorText);
+    const isAborted = /ERR_ABORTED/i.test(errorText);
+    if (!isClientBlocked && isAborted) continue;
+
+    const method = r.method || 'GET';
+    const url = truncateString(r.url || '', 260);
+    const resourceType = r.resourceType || 'Other';
+    const initiator = pickBestBlockedInitiator(r);
+    const key = `${method}\0${url}\0${errorText}\0${initiator}`;
+    const existing = dedup.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      dedup.set(key, {
+        url,
+        method,
+        resourceType,
+        errorText,
+        initiator,
+        count: 1,
+        _isClientBlocked: isClientBlocked ? 1 : 0,
+        _typeRank: HIGH_PRIORITY_BLOCKED_TYPES.has(resourceType)
+          ? 2
+          : STATIC_ASSET_TYPES.has(resourceType) || resourceType === 'Media'
+            ? 0
+            : 1,
+      });
+    }
+  }
+
+  return Array.from(dedup.values())
+    .sort(
+      (a, b) =>
+        b._isClientBlocked - a._isClientBlocked ||
+        b._typeRank - a._typeRank ||
+        b.count - a.count,
+    )
+    .slice(0, 25)
+    .map(({ _isClientBlocked, _typeRank, ...entry }) => entry);
+}
+
+function unpackedExtRank(filePath) {
+  const f = String(filePath || '').toLowerCase();
+  if (f.endsWith('.js')) return 2;
+  if (f.endsWith('.html')) return 1;
+  return 0;
+}
+
+function summarizeUnpackedBlobs(unpackedBlobFiles) {
+  const byApi = {};
+  for (const entry of unpackedBlobFiles || []) {
+    const api = entry?.api || 'unpack';
+    byApi[api] = (byApi[api] || 0) + 1;
+  }
+  const top = [...(unpackedBlobFiles || [])]
+    .sort(
+      (a, b) =>
+        unpackedExtRank(b.file) - unpackedExtRank(a.file) ||
+        (b.length || 0) - (a.length || 0),
+    )
+    .slice(0, 5)
+    .map((e) => ({
+      file: e.file,
+      api: e.api,
+      length: e.length,
+      truncated: Boolean(e.truncated),
+      ...(e.caller ? { caller: e.caller } : {}),
+    }));
+  return { unpackedBlobsByApi: byApi, topUnpackedBlobs: top };
+}
+
 /**
  * Build root INDEX.json summarizing every bundle file, byte/line counts,
  * collection counts, and direct pointers to high-signal findings.
  */
 export function buildAgentIndex({
   session = null,
+  requests = [],
   files = new Map(),
   killTree = null,
   privacyIntel = null,
@@ -395,6 +509,8 @@ export function buildAgentIndex({
   structuredFiles.sort((a, b) => a.path.localeCompare(b.path));
   const durationMs =
     session?.endedAt && session?.startedAt ? Math.max(0, session.endedAt - session.startedAt) : 0;
+  const blockedRequests = buildBlockedRequestsHighlights(requests);
+  const { unpackedBlobsByApi, topUnpackedBlobs } = summarizeUnpackedBlobs(unpackedBlobFiles);
 
   return {
     schemaVersion: 1,
@@ -421,8 +537,10 @@ export function buildAgentIndex({
     files: structuredFiles,
     collections,
     highlights: {
+      blockedRequests,
       ssaiAdManifestFiles,
-      unpackedBlobFiles: unpackedBlobFiles.slice(0, 30),
+      unpackedBlobsByApi,
+      unpackedBlobFiles: topUnpackedBlobs,
       topKillTreeRoots: (killTree?.roots || []).slice(0, 8).map((r) => ({
         scriptUrl: r.scriptUrl,
         safeToBlockHint: r.safeToBlockHint,

@@ -308,4 +308,113 @@ describe('agent-index.js & AI exploration bundle artifacts', () => {
     const reqEntry = index.files.find((f) => f.path === 'network/requests.jsonl');
     assert.ok(reqEntry && reqEntry.lines === 7 && reqEntry.bytes > 0);
   });
+
+  it('surfaces blockedRequests with initiators and trims unpackedBlobFiles to top 5 with API counts in INDEX.json', () => {
+    const bundle = buildBundleFiles({
+      session: {
+        id: 'sess-plex-idx',
+        url: 'https://watch.plex.tv/',
+        hostname: 'watch.plex.tv',
+        initialHostname: 'watch.plex.tv',
+        startedAt: 1700000000000,
+        endedAt: 1700000005000,
+        status: 'completed',
+      },
+      requests: [
+        {
+          requestId: 'b1',
+          url: 'https://imasdk.googleapis.com/js/sdkloader/ima3.js',
+          method: 'GET',
+          resourceType: 'Script',
+          failed: true,
+          errorText: 'net::ERR_BLOCKED_BY_CLIENT',
+          initiator: {
+            stack: [{ url: 'https://watch.plex.tv/_next/static/chunks/0z0.js', lineNumber: 0, columnNumber: 206467 }],
+          },
+        },
+        {
+          requestId: 'b2',
+          url: 'https://doubleclick.com/',
+          method: 'HEAD',
+          resourceType: 'Fetch',
+          failed: true,
+          errorText: 'net::ERR_BLOCKED_BY_CLIENT',
+          initiator: {
+            stack: [
+              { url: '__devtools_re_collector_internal__/main-hooks.js', lineNumber: 10, columnNumber: 2 },
+              { url: 'https://watch.plex.tv/_next/static/chunks/0e64.js', lineNumber: 0, columnNumber: 24891 },
+            ],
+          },
+        },
+        {
+          requestId: 'b3',
+          url: 'https://doubleclick.com/',
+          method: 'HEAD',
+          resourceType: 'Fetch',
+          failed: true,
+          errorText: 'net::ERR_BLOCKED_BY_CLIENT',
+          initiator: {
+            stack: [{ url: 'https://watch.plex.tv/_next/static/chunks/0e64.js', lineNumber: 0, columnNumber: 24891 }],
+          },
+        },
+        {
+          requestId: 'b4',
+          url: 'https://images.plex.tv/poster.jpg',
+          method: 'GET',
+          resourceType: 'Image',
+          failed: true,
+          errorText: 'net::ERR_ABORTED',
+        },
+      ],
+      events: [
+        { kind: 'hook', hookType: 'unpack_text_decoder', data: { api: 'TextDecoder.decode', fullText: '{"a":1}' } },
+        { kind: 'hook', hookType: 'unpack_text_decoder', data: { api: 'TextDecoder.decode', fullText: '{"b":22}' } },
+        { kind: 'hook', hookType: 'unpack_text_decoder', data: { api: 'TextDecoder.decode', fullText: '{"c":333}' } },
+        { kind: 'hook', hookType: 'unpack_text_decoder', data: { api: 'TextDecoder.decode', fullText: '{"d":4444}' } },
+        {
+          kind: 'hook',
+          hookType: 'unpack_atob',
+          data: {
+            api: 'atob',
+            fullText: `var payload = "${'x'.repeat(200)}";`,
+            stack: ['at https://watch.plex.tv/boot.js:12:5'],
+          },
+        },
+        {
+          kind: 'hook',
+          hookType: 'unpack_blob_url',
+          data: {
+            api: 'URL.createObjectURL',
+            fullText: `function workerMain() { return "${'y'.repeat(100)}"; }`,
+          },
+        },
+      ],
+    });
+
+    const index = JSON.parse(bundle.files.get('INDEX.json'));
+
+    // blockedRequests highlights surface ima3.js and deduplicated HEAD doubleclick.com, skipping ERR_ABORTED image
+    assert.equal(index.highlights.blockedRequests.length, 2);
+    const dc = index.highlights.blockedRequests.find((r) => r.url === 'https://doubleclick.com/');
+    assert.ok(dc);
+    assert.equal(dc.method, 'HEAD');
+    assert.equal(dc.count, 2);
+    assert.equal(dc.initiator, 'https://watch.plex.tv/_next/static/chunks/0e64.js:0:24891');
+    const ima = index.highlights.blockedRequests.find((r) => r.url.includes('ima3.js'));
+    assert.ok(ima);
+    assert.equal(ima.initiator, 'https://watch.plex.tv/_next/static/chunks/0z0.js:0:206467');
+
+    // unpackedBlobsByApi summarizes all 6 blobs; unpackedBlobFiles capped at 5 prioritizing .js over .json
+    assert.deepEqual(index.highlights.unpackedBlobsByApi, {
+      'TextDecoder.decode': 4,
+      atob: 1,
+      'URL.createObjectURL': 1,
+    });
+    assert.equal(index.highlights.unpackedBlobFiles.length, 5);
+    assert.ok(index.highlights.unpackedBlobFiles[0].file.endsWith('.js'));
+    assert.equal(index.highlights.unpackedBlobFiles[0].api, 'atob');
+    assert.equal(index.highlights.unpackedBlobFiles[0].caller, 'https://watch.plex.tv/boot.js');
+    assert.ok(index.highlights.unpackedBlobFiles[1].file.endsWith('.js'));
+    assert.equal(index.highlights.unpackedBlobFiles[1].api, 'URL.createObjectURL');
+  });
 });
