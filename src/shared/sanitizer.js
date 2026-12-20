@@ -1,5 +1,7 @@
 import { getHostname } from './classify.js';
 
+const JWE_RE =
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b/g;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const EXT_ID_RE = /chrome-extension:\/\/[a-p]{32}\//gi;
@@ -17,11 +19,48 @@ const SENSITIVE_QUERY_PARAMS = new Set([
   'oauth',
   'session',
   'session_id',
+  'sessionid',
   'sid',
   'uid',
   'user_id',
   'userid',
   'unique_id',
+  'device_id',
+  'deviceid',
+  'client_id',
+  'clientid',
+  'visitor_id',
+  'visitorid',
+  'account_id',
+  'accountid',
+  'member_id',
+  'memberid',
+  'buyeruid',
+  'dspuid',
+  'partneruserid',
+  'uuid',
+  'guid',
+  'fpid',
+  'ppid',
+  'ppuid',
+  'puid',
+  'nuid',
+  'xuid',
+  'tsig',
+  'uid2',
+  'uid2t',
+  'uidd',
+  'uiddt',
+  'id5id',
+  'tdid',
+  'idfa',
+  'gaid',
+  'aaid',
+  'auid',
+  'cookie',
+  'cookies',
+  'crumb',
+  '.crumb',
   'email',
   'mail',
   'phone',
@@ -42,6 +81,28 @@ const SENSITIVE_QUERY_PARAMS = new Set([
   'xsrf',
   'nonce',
 ]);
+
+const SAFE_QUERY_PARAMS = new Set(['gpp_sid']);
+
+const SENSITIVE_PARAM_PATTERNS = [
+  /(?:token|crumb|csrf|xsrf|password|passwd|secret|apikey|api[_-]?key|oauth|bearer|signature|email|e-mail|phone)/i,
+  /(?:^|[_.-])tkn$/i,
+  /(?:^|[_.-]|[a-z])cookie(?:s|id)?$/i,
+  /(?:^|[_.-])session(?:[_-]?id)?$/i,
+  /session[_-]?id$/i,
+  /(?:user|device|visitor|account|member|viewer|subscriber|unique|browser|machine|fp|fingerprint)[_-]?(?:id|uid|guid|uuid|key|hash)$/i,
+  /(?:^|[_.-])(?:uid|tuid|puid|ppuid|fpid|uuid|guid|sid)$/i,
+  /^eid[_.-]/i,
+];
+
+function isSensitiveQueryParam(rawKey) {
+  const key = String(rawKey || '').trim();
+  if (!key) return false;
+  const lower = key.toLowerCase();
+  if (SAFE_QUERY_PARAMS.has(lower)) return false;
+  if (SENSITIVE_QUERY_PARAMS.has(lower)) return true;
+  return SENSITIVE_PARAM_PATTERNS.some((re) => re.test(key));
+}
 
 const SENSITIVE_HEADERS = new Set([
   'authorization',
@@ -107,6 +168,7 @@ const REDACTED_MARKER_RE = /^\[REDACTED(?:_[A-Z]+)?\]$/;
 function scrubLightText(text) {
   if (typeof text !== 'string' || !text) return text;
   return text
+    .replace(JWE_RE, '[REDACTED_JWE]')
     .replace(JWT_RE, '[REDACTED_JWT]')
     .replace(EMAIL_RE, '[REDACTED_EMAIL]')
     .replace(EXT_ID_RE, 'chrome-extension://[REDACTED_EXT_ID]/');
@@ -147,17 +209,19 @@ export function sanitizeUrl(rawUrl) {
     const u = new URL(light);
     let changed = false;
     for (const [k, v] of Array.from(u.searchParams.entries())) {
-      if (SENSITIVE_QUERY_PARAMS.has(k.toLowerCase())) {
+      if (isSensitiveQueryParam(k)) {
         if (v && !REDACTED_MARKER_RE.test(v)) {
           u.searchParams.set(k, '[REDACTED]');
           changed = true;
         }
-      } else if (v && (JWT_RE.test(v) || EMAIL_RE.test(v))) {
+      } else if (v && (JWE_RE.test(v) || JWT_RE.test(v) || EMAIL_RE.test(v))) {
+        JWE_RE.lastIndex = 0;
         JWT_RE.lastIndex = 0;
         EMAIL_RE.lastIndex = 0;
         u.searchParams.set(k, scrubLightText(v));
         changed = true;
       }
+      JWE_RE.lastIndex = 0;
       JWT_RE.lastIndex = 0;
       EMAIL_RE.lastIndex = 0;
     }
@@ -165,6 +229,7 @@ export function sanitizeUrl(rawUrl) {
     return u
       .toString()
       .replace(/%5BREDACTED%5D/g, '[REDACTED]')
+      .replace(/%5BREDACTED_JWE%5D/g, '[REDACTED_JWE]')
       .replace(/%5BREDACTED_JWT%5D/g, '[REDACTED_JWT]')
       .replace(/%5BREDACTED_EMAIL%5D/g, '[REDACTED_EMAIL]');
   } catch {
@@ -369,12 +434,45 @@ function sanitizeStackArray(stack) {
   });
 }
 
-function sanitizeEventData(data, hookType) {
+function scrubUrlsInText(text, exfilTokens) {
+  if (typeof text !== 'string' || !text) return text;
+  return text.replace(/https?:\/\/[^\s|"'<>]+/gi, (match) =>
+    scrubExfilTokens(sanitizeUrl(match), exfilTokens),
+  );
+}
+
+function sanitizeAuditDetails(details, exfilTokens) {
+  if (!details || typeof details !== 'object') return details;
+  const out = { ...details };
+  for (const urlField of ['url', 'blockedURL', 'site']) {
+    if (typeof out[urlField] === 'string') {
+      out[urlField] = scrubExfilTokens(sanitizeUrl(out[urlField]), exfilTokens);
+    }
+  }
+  for (const [k, v] of Object.entries(out)) {
+    if (k === 'url' || k === 'blockedURL' || k === 'site') continue;
+    if (typeof v === 'string') {
+      out[k] = scrubExfilTokens(redactSensitiveText(scrubUrlsInText(v, exfilTokens)), exfilTokens);
+    } else if (Array.isArray(v)) {
+      out[k] = v.map((item) =>
+        typeof item === 'string'
+          ? scrubExfilTokens(redactSensitiveText(scrubUrlsInText(item, exfilTokens)), exfilTokens)
+          : item,
+      );
+    }
+  }
+  return out;
+}
+
+function sanitizeEventData(data, hookType, exfilTokens) {
   if (!data || typeof data !== 'object') return data;
   const out = { ...data };
-  for (const field of ['payload', 'value', 'valuePreview', 'dataPreview', 'preview', 'fullText', 'text', 'stack', 'message']) {
+  for (const field of ['payload', 'value', 'valuePreview', 'dataPreview', 'preview', 'fullText', 'text', 'stack', 'message', 'summary']) {
     if (typeof out[field] === 'string') {
-      out[field] = redactSensitiveText(out[field]);
+      const withUrls = field === 'text' || field === 'message' || field === 'summary'
+        ? scrubUrlsInText(out[field], exfilTokens)
+        : out[field];
+      out[field] = scrubExfilTokens(redactSensitiveText(withUrls), exfilTokens);
     }
   }
   if (Array.isArray(out.stack)) {
@@ -385,11 +483,15 @@ function sanitizeEventData(data, hookType) {
   }
   for (const urlField of ['url', 'frameUrl', 'sourceUrl']) {
     if (typeof out[urlField] === 'string') {
-      out[urlField] = sanitizeUrl(out[urlField]);
+      out[urlField] = scrubExfilTokens(sanitizeUrl(out[urlField]), exfilTokens);
     }
   }
   if (Array.isArray(out.args)) {
-    out.args = out.args.map((a) => (typeof a === 'string' ? redactSensitiveText(a) : a));
+    out.args = out.args.map((a) =>
+      typeof a === 'string'
+        ? scrubExfilTokens(redactSensitiveText(scrubUrlsInText(a, exfilTokens)), exfilTokens)
+        : a,
+    );
   }
   if (hookType === 'cookie_write' || hookType === 'storage_write') {
     if ('value' in out) out.value = '[REDACTED]';
@@ -398,12 +500,15 @@ function sanitizeEventData(data, hookType) {
   return out;
 }
 
-function sanitizeEvent(ev) {
+function sanitizeEvent(ev, exfilTokens) {
   if (!ev || typeof ev !== 'object') return ev;
   const out = { ...ev };
-  for (const field of ['payload', 'value', 'valuePreview', 'preview', 'fullText', 'text', 'stack', 'message']) {
+  for (const field of ['payload', 'value', 'valuePreview', 'preview', 'fullText', 'text', 'stack', 'message', 'summary']) {
     if (typeof out[field] === 'string') {
-      out[field] = redactSensitiveText(out[field]);
+      const withUrls = field === 'text' || field === 'message' || field === 'summary'
+        ? scrubUrlsInText(out[field], exfilTokens)
+        : out[field];
+      out[field] = scrubExfilTokens(redactSensitiveText(withUrls), exfilTokens);
     }
   }
   if (Array.isArray(out.stack)) {
@@ -414,14 +519,21 @@ function sanitizeEvent(ev) {
   }
   for (const urlField of ['url', 'frameUrl']) {
     if (typeof out[urlField] === 'string') {
-      out[urlField] = sanitizeUrl(out[urlField]);
+      out[urlField] = scrubExfilTokens(sanitizeUrl(out[urlField]), exfilTokens);
     }
   }
   if (Array.isArray(out.args)) {
-    out.args = out.args.map((a) => (typeof a === 'string' ? redactSensitiveText(a) : a));
+    out.args = out.args.map((a) =>
+      typeof a === 'string'
+        ? scrubExfilTokens(redactSensitiveText(scrubUrlsInText(a, exfilTokens)), exfilTokens)
+        : a,
+    );
+  }
+  if (ev.details && typeof ev.details === 'object') {
+    out.details = sanitizeAuditDetails(ev.details, exfilTokens);
   }
   if (ev.data && typeof ev.data === 'object') {
-    out.data = sanitizeEventData(ev.data, ev.hookType);
+    out.data = sanitizeEventData(ev.data, ev.hookType, exfilTokens);
   }
   if (ev.kind === 'hook' && (ev.hookType === 'cookie_write' || ev.hookType === 'storage_write')) {
     if ('value' in out) out.value = '[REDACTED]';
@@ -626,7 +738,9 @@ export function sanitizeBundleInput({
           : sc,
       )
     : [];
-  const sanitizedEvents = Array.isArray(events) ? events.map(sanitizeEvent) : [];
+  const sanitizedEvents = Array.isArray(events)
+    ? events.map((ev) => sanitizeEvent(ev, exfilTokens))
+    : [];
   const sanitizedInitialHtml = initialHtml
     ? {
         ...initialHtml,

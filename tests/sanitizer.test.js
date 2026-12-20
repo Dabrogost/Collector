@@ -8,6 +8,17 @@ function makeJwt(payloadObj, headerObj = { alg: 'HS256', typ: 'JWT' }) {
   return `${b64u(headerObj)}.${b64u(payloadObj)}.sig_secret_999`;
 }
 
+function makeJwe(
+  headerObj = { alg: 'RSA-OAEP-256', enc: 'A256GCM' },
+  encryptedKey = 'encrypted_key_part_1234',
+  iv = 'iv_part_56789012',
+  ciphertext = 'ciphertext_secret_abcdef',
+  tag = 'auth_tag_secret_xyz123',
+) {
+  const b64u = (obj) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+  return `${b64u(headerObj)}.${encryptedKey}.${iv}.${ciphertext}.${tag}`;
+}
+
 describe('sanitizer.js & sanitized bundle export', () => {
   it('sanitizes URLs and scrubs sensitive text markers', () => {
     const jwt = makeJwt({ sub: 'user-42', email: 'alice@example.com' });
@@ -19,6 +30,46 @@ describe('sanitizer.js & sanitized bundle export', () => {
     assert.doesNotMatch(cleaned, /abc123/);
     assert.doesNotMatch(cleaned, /sess99/);
     assert.doesNotMatch(cleaned, /sig_secret_999/);
+
+    // Compound sensitive query params vs harmless params
+    const compoundUrl =
+      'https://sync.example.com/pixel?external_user_id=ext_999&piggybackCookie=pig_888&msToken=ms_777&device_id=dev_666&partner_device_id=pdev_555&dspCookie=dsp_444&.crumb=cr_333&x-signature=xs_222&response.session=rs_111&adx_uid=adx_000&eid_uidapi.com=eid_aaa&auid=auid_bbb&dtm_user_tkn=tkn_ccc&neustarcookieid=ncid_ddd&foo=bar&device=desktop&siteId=12345&client=hawkeye&gpp_sid=-1&adId=6273062';
+    const cleanedCompound = sanitizeUrl(compoundUrl);
+    for (const secret of [
+      'ext_999',
+      'pig_888',
+      'ms_777',
+      'dev_666',
+      'pdev_555',
+      'dsp_444',
+      'cr_333',
+      'xs_222',
+      'rs_111',
+      'adx_000',
+      'eid_aaa',
+      'auid_bbb',
+      'tkn_ccc',
+      'ncid_ddd',
+    ]) {
+      assert.equal(cleanedCompound.includes(secret), false, `Expected "${secret}" to be redacted in ${cleanedCompound}`);
+    }
+    assert.match(cleanedCompound, /foo=bar/);
+    assert.match(cleanedCompound, /device=desktop/);
+    assert.match(cleanedCompound, /siteId=12345/);
+    assert.match(cleanedCompound, /client=hawkeye/);
+    assert.match(cleanedCompound, /gpp_sid=-1/);
+    assert.match(cleanedCompound, /adId=6273062/);
+
+    // Compact 5-part JWEs (standard + direct alg:"dir" with empty encrypted key)
+    const stdJwe = makeJwe();
+    const dirJwe = makeJwe({ alg: 'dir', enc: 'A256GCM' }, '', 'dir_iv_12345678', 'dir_cipher_secret_99', 'dir_tag_secret_88');
+    const scrubbedJweText = redactSensitiveText(`std=${stdJwe} dir=${dirJwe}`);
+    assert.equal(scrubbedJweText, 'std=[REDACTED_JWE] dir=[REDACTED_JWE]');
+    const scrubbedJweUrl = sanitizeUrl(`https://api.example.com/cb?state=${stdJwe}&enc=${dirJwe}&ok=1`);
+    assert.match(scrubbedJweUrl, /state=\[REDACTED_JWE\]/);
+    assert.match(scrubbedJweUrl, /enc=\[REDACTED_JWE\]/);
+    assert.match(scrubbedJweUrl, /ok=1/);
+    assert.doesNotMatch(scrubbedJweUrl, /ciphertext_secret_abcdef|dir_cipher_secret_99/);
 
     const ircText = 'PASS oauth:mysecretirc\r\nNICK real_streamer_fan\r\nUSER realuser 0 * :Real Name\r\n';
     const scrubbedIrc = redactSensitiveText(ircText);
@@ -44,6 +95,13 @@ describe('sanitizer.js & sanitized bundle export', () => {
 
   it('produces a fully sanitized bundle without mutating caller inputs while preserving audit & exfil signals', () => {
     const secretJwt = makeJwt({ sub: 'u_999', email: 'person@gmail.com' });
+    const secretJwe = makeJwe(
+      { alg: 'RSA-OAEP-256', enc: 'A256GCM' },
+      'bundle_enc_key_1',
+      'bundle_iv_123456',
+      'bundle_jwe_cipher_secret',
+      'bundle_jwe_tag_secret',
+    );
     const exfilToken = 'super_unique_uid_9876543210';
     const shotBytes = new Uint8Array([1, 2, 3, 4]);
     const manifestText = [
@@ -212,11 +270,24 @@ describe('sanitizer.js & sanitized bundle export', () => {
           },
         ],
       },
+      {
+        kind: 'audit',
+        timestamp: 1765800005000,
+        code: 'CookieIssue',
+        summary: `cookie=SyncRTB4@.pubmatic.com | WarnThirdPartyPhaseout | https://simage2.pubmatic.com/AdServer/Pug?piggybackCookie=audit_pig_secret&external_user_id=audit_ext_secret&msToken=audit_ms_secret&enc=${secretJwe}&gdpr=0`,
+        details: {
+          cookieName: 'SyncRTB4',
+          cookieDomain: '.pubmatic.com',
+          url: `https://simage2.pubmatic.com/AdServer/Pug?piggybackCookie=audit_pig_secret&external_user_id=audit_ext_secret&msToken=audit_ms_secret&gdpr=0`,
+          blockedURL: `https://blocked.example.com/hit?device_id=audit_dev_secret`,
+          warningReasons: ['WarnThirdPartyPhaseout'],
+        },
+      },
     ];
 
-    const initialHtml = { html: `<html><body>Welcome initial@yahoo.com</body></html>` };
+    const initialHtml = { html: `<html><body>Welcome initial@yahoo.com <!-- ${secretJwe} --></body></html>` };
     const latestSnapshot = {
-      renderedHtml: `<html><body>Rendered rendered@yahoo.com <!-- ${secretJwt} --></body></html>`,
+      renderedHtml: `<html><body>Rendered rendered@yahoo.com <!-- ${secretJwt} ${secretJwe} --></body></html>`,
       screenshotHash: 'hash_shot_1',
       screenshotExt: 'webp',
       storage: {
@@ -341,7 +412,21 @@ describe('sanitizer.js & sanitized bundle export', () => {
     assert.doesNotMatch(bundle.files.get('dom/rendered.html'), /rendered@yahoo\.com/);
     assert.doesNotMatch(bundle.files.get('dom/rendered.html'), /sig_secret_999/);
 
-    // Check every exported text file for leaked raw secrets / JWTs / bank cookies / emails
+    // Audit summary & details scrubbed while preserving non-sensitive structure
+    const auditsJsonl = bundle.files.get('runtime/audits.jsonl');
+    assert.ok(auditsJsonl);
+    const auditRecord = JSON.parse(auditsJsonl.trim());
+    assert.equal(auditRecord.code, 'CookieIssue');
+    assert.equal(auditRecord.details.cookieName, 'SyncRTB4');
+    assert.deepEqual(auditRecord.details.warningReasons, ['WarnThirdPartyPhaseout']);
+    assert.match(auditRecord.summary, /piggybackCookie=\[REDACTED\]/);
+    assert.match(auditRecord.summary, /external_user_id=\[REDACTED\]/);
+    assert.match(auditRecord.summary, /msToken=\[REDACTED\]/);
+    assert.match(auditRecord.summary, /enc=\[REDACTED_JWE\]/);
+    assert.match(auditRecord.summary, /gdpr=0/);
+    assert.match(auditRecord.details.blockedURL, /device_id=\[REDACTED\]/);
+
+    // Check every exported text file for leaked raw secrets / JWTs / JWEs / audit URL IDs / bank cookies / emails
     const forbidden = [
       'raw_cookie_b',
       'set_cookie_secret_val',
@@ -361,6 +446,12 @@ describe('sanitizer.js & sanitized bundle export', () => {
       'ss_secret_val',
       'user-email-key',
       'sig_secret_999',
+      'bundle_jwe_cipher_secret',
+      'bundle_jwe_tag_secret',
+      'audit_pig_secret',
+      'audit_ext_secret',
+      'audit_ms_secret',
+      'audit_dev_secret',
       'RealUserName',
       'leak@js.org',
       'unpack@example.com',
