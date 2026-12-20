@@ -726,27 +726,29 @@
     }
   } catch {}
 
-  if (typeof globalThis.postMessage === 'function') {
+  // Observe postMessage passively via a capture-phase listener so globalThis.postMessage
+  // stays native and MessageEvent.source is never altered for same-origin iframes/popups.
+  if (typeof globalThis.addEventListener === 'function') {
     try {
-      const origPostMessage = globalThis.postMessage;
-      globalThis.postMessage = new Proxy(origPostMessage, {
-        apply(target, thisArg, argArray) {
+      globalThis.addEventListener(
+        'message',
+        (ev) => {
           try {
-            const stack = captureCallerStack(2);
-            if (!isInternalCall(stack)) {
-              const targetOrigin = typeof argArray[1] === 'string' ? argArray[1] : '*';
-              if (allowDedupe(`post_message:${targetOrigin}:${stack[0] || ''}`, 5)) {
-                pushEvent('hook', 'post_message', {
-                  targetOrigin: trunc(targetOrigin, 160),
-                  dataPreview: previewValue(argArray[0], 200),
-                  stack,
-                });
-              }
+            const origin = trunc(ev?.origin || '*', 160);
+            const dataPreview = previewValue(ev?.data, 200);
+            if (allowDedupe(`post_message:${origin}:${dataPreview.slice(0, 40)}`, 10)) {
+              pushEvent('hook', 'post_message', {
+                targetOrigin: origin,
+                origin,
+                direction: 'incoming',
+                dataPreview,
+                stack: [],
+              });
             }
           } catch {}
-          return Reflect.apply(target, thisArg, argArray);
         },
-      });
+        true,
+      );
     } catch {}
   }
 

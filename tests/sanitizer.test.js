@@ -91,6 +91,21 @@ describe('sanitizer.js & sanitized bundle export', () => {
     assert.doesNotMatch(scrubbedJson, /abcdefghijklmnopabcdefghijklmnop/);
     assert.match(scrubbedJson, /"ok":true/);
     assert.match(scrubbedJson, /\[REDACTED_EXT_ID\]/);
+
+    // Vudu-style JSON string arrays & dotted account key
+    const arrayJson = JSON.stringify({
+      accountId: ['98588101'],
+      userId: ['u_777'],
+      'v.accountId': '98588101',
+      ok: ['true'],
+    });
+    const scrubbedArrayJson = redactSensitiveText(arrayJson);
+    assert.doesNotMatch(scrubbedArrayJson, /98588101/);
+    assert.doesNotMatch(scrubbedArrayJson, /u_777/);
+    assert.match(scrubbedArrayJson, /"accountId":\["\[REDACTED\]"\]/);
+    assert.match(scrubbedArrayJson, /"userId":\["\[REDACTED\]"\]/);
+    assert.match(scrubbedArrayJson, /"v\.accountId":"\[REDACTED\]"/);
+    assert.match(scrubbedArrayJson, /"ok":\["true"\]/);
   });
 
   it('produces a fully sanitized bundle without mutating caller inputs while preserving audit & exfil signals', () => {
@@ -198,6 +213,19 @@ describe('sanitizer.js & sanitized bundle export', () => {
         wallTime: 1765800005,
         bodyHash: 'hash_xml_1',
       },
+      {
+        requestId: 'r6',
+        url: 'https://api.vudu.com/api2/',
+        method: 'POST',
+        status: 200,
+        resourceType: 'XHR',
+        mimeType: 'application/json',
+        isThirdParty: true,
+        wallTime: 1765800006,
+        postData:
+          'contentType=application/x-vudu-url-note&query=_type%3DadvertContentStreamingSessionStart%26accountId%3D98588101%26sessionKey%3D1NPR_secret_key_xyz%26adobeEcid%3D73921260518170785237',
+        bodyHash: 'hash_vudu_1',
+      },
     ];
 
     const bodiesByHash = new Map([
@@ -222,6 +250,13 @@ describe('sanitizer.js & sanitized bundle export', () => {
             '  <Impression>https://track.example.com/p?keep=1&amp;external_user_id=xml_ext_888</Impression>',
             '</VAST>',
           ].join('\n'),
+        },
+      ],
+      [
+        'hash_vudu_1',
+        {
+          ext: 'json',
+          content: '/*-secure-{"_type":"accountStatus","accountId":["98588101"],"userId":["vudu_uid_555"],"state":["active"]}*/',
         },
       ],
       ['hash_m3u8_1', { ext: 'm3u8', content: manifestText }],
@@ -467,8 +502,21 @@ describe('sanitizer.js & sanitized bundle export', () => {
     assert.ok(jsonBody);
     assert.match(jsonBody, /device_id=\[REDACTED\]&ok=1/);
 
-    // Check every exported text file for leaked raw secrets / JWTs / JWEs / audit URL IDs / body URLs / bank cookies / emails
+    // Vudu nested form-encoded POST body & array-wrapped JSON response
+    const vuduBody = bundle.files.get('network/bodies/hash_vudu_1.json');
+    assert.ok(vuduBody);
+    assert.match(vuduBody, /"_type":"accountStatus"/);
+    assert.match(vuduBody, /"state":\["active"\]/);
+    assert.match(vuduBody, /"accountId":\["\[REDACTED\]"\]/);
+    assert.match(vuduBody, /"userId":\["\[REDACTED\]"\]/);
+    assert.match(reqJsonl, /advertContentStreamingSessionStart/);
+
+    // Check every exported text file for leaked raw secrets / JWTs / JWEs / audit URL IDs / body URLs / Vudu IDs / bank cookies / emails
     const forbidden = [
+      '98588101',
+      '1NPR_secret_key_xyz',
+      '73921260518170785237',
+      'vudu_uid_555',
       'raw_cookie_b',
       'set_cookie_secret_val',
       'dev-secret-111',

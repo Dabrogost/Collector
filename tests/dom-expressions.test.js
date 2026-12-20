@@ -197,4 +197,48 @@ describe('injected page expressions & main-hooks.js', () => {
     assert.equal(pixels.length, 1);
     assert.match(pixels[0].data.url, /tracker\.example\/cgi-bin\/pixel/);
   });
+
+  it('leaves globalThis.postMessage native and observes messages via capture-phase listener', async () => {
+    const hookSrc = await fs.readFile(resolve(rootDir, 'src/hooks/main-hooks.js'), 'utf8');
+    const origPostMessage = function postMessage() {};
+    const listeners = [];
+    const sandbox = {
+      Symbol,
+      Map,
+      Set,
+      Object,
+      Array,
+      String,
+      Number,
+      Boolean,
+      Proxy,
+      Reflect,
+      Error,
+      JSON,
+      postMessage: origPostMessage,
+      addEventListener(type, fn, capture) {
+        listeners.push({ type, fn, capture });
+      },
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(`${hookSrc}\n//# sourceURL=__devtools_re_collector_internal__/main-hooks.js`, sandbox);
+
+    // Must never wrap or proxy window.postMessage (preserves incumbent-realm MessageEvent.source)
+    assert.equal(sandbox.postMessage, origPostMessage);
+    const msgListener = listeners.find((l) => l.type === 'message' && l.capture === true);
+    assert.ok(msgListener, 'Expected capture-phase message event listener');
+
+    msgListener.fn({
+      origin: 'https://athome.fandango.com',
+      data: { type: 'com.vudu.player.frame.loaded' },
+    });
+
+    const drained = sandbox[Symbol.for('__devtools_re_collector_hooks_v1__')].drain();
+    const pmEvents = drained.events.filter((e) => e.type === 'post_message');
+    assert.equal(pmEvents.length, 1);
+    assert.equal(pmEvents[0].data.origin, 'https://athome.fandango.com');
+    assert.equal(pmEvents[0].data.targetOrigin, 'https://athome.fandango.com');
+    assert.equal(pmEvents[0].data.direction, 'incoming');
+    assert.match(pmEvents[0].data.dataPreview, /com\.vudu\.player\.frame\.loaded/);
+  });
 });

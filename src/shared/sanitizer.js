@@ -20,6 +20,10 @@ const SENSITIVE_QUERY_PARAMS = new Set([
   'session',
   'session_id',
   'sessionid',
+  'sessionkey',
+  'session_key',
+  'adobeecid',
+  'ecid',
   'sid',
   'uid',
   'user_id',
@@ -88,8 +92,8 @@ const SENSITIVE_PARAM_PATTERNS = [
   /(?:token|crumb|csrf|xsrf|password|passwd|secret|apikey|api[_-]?key|oauth|bearer|signature|email|e-mail|phone)/i,
   /(?:^|[_.-])tkn$/i,
   /(?:^|[_.-]|[a-z])cookie(?:s|id)?$/i,
-  /(?:^|[_.-])session(?:[_-]?id)?$/i,
-  /session[_-]?id$/i,
+  /(?:^|[_.-])session(?:[_-]?(?:id|key|token))?$/i,
+  /session[_-]?(?:id|key|token)$/i,
   /(?:user|device|visitor|account|member|viewer|subscriber|unique|browser|machine|fp|fingerprint)[_-]?(?:id|uid|guid|uuid|key|hash)$/i,
   /(?:^|[_.-])(?:uid|tuid|puid|ppuid|fpid|uuid|guid|sid)$/i,
   /^eid[_.-]/i,
@@ -143,6 +147,15 @@ const SENSITIVE_JSON_KEYS = [
   'secret',
   'sessionId',
   'session_id',
+  'sessionKey',
+  'session_key',
+  'accountId',
+  'account_id',
+  'v\\.accountId',
+  'userId',
+  'deviceId',
+  'adobeEcid',
+  'ecid',
   'login',
   'username',
   'displayName',
@@ -157,6 +170,10 @@ const SENSITIVE_JSON_KEYS = [
 
 const JSON_KV_RE = new RegExp(
   `("(?:${SENSITIVE_JSON_KEYS.join('|')})"\\s*:\\s*")((?:\\\\.|[^"\\\\])*)(")`,
+  'gi',
+);
+const JSON_ARRAY_KV_RE = new RegExp(
+  `("(?:${SENSITIVE_JSON_KEYS.join('|')})"\\s*:\\s*\\[\\s*")((?:\\\\.|[^"\\\\])*)("\\s*\\])`,
   'gi',
 );
 
@@ -188,6 +205,10 @@ export function redactSensitiveText(text) {
   out = out.replace(IRC_USER_RE, '$1[REDACTED]');
   out = out.replace(BEARER_OAUTH_RE, '$1[REDACTED]');
   out = out.replace(JSON_KV_RE, (full, prefix, val, suffix) => {
+    if (!val || REDACTED_MARKER_RE.test(val)) return full;
+    return `${prefix}[REDACTED]${suffix}`;
+  });
+  out = out.replace(JSON_ARRAY_KV_RE, (full, prefix, val, suffix) => {
     if (!val || REDACTED_MARKER_RE.test(val)) return full;
     return `${prefix}[REDACTED]${suffix}`;
   });
@@ -390,6 +411,55 @@ function scrubExfilTokens(text, exfilTokens) {
   return out;
 }
 
+function scrubFormEncodedBody(text, depth = 0) {
+  if (typeof text !== 'string' || !text || depth > 2) return text;
+  const trimmed = text.trimStart();
+  if (depth === 0 && (trimmed.startsWith('{') || trimmed.startsWith('[') || trimmed.startsWith('<'))) {
+    return text;
+  }
+  if (!text.includes('=')) return text;
+
+  let changed = false;
+  const parts = text.split('&');
+  const outParts = parts.map((part) => {
+    const eq = part.indexOf('=');
+    if (eq === -1) return part;
+    const rawKey = part.slice(0, eq);
+    const rawVal = part.slice(eq + 1);
+    if (!rawVal) return part;
+
+    let decodedKey = rawKey;
+    try {
+      decodedKey = decodeURIComponent(rawKey.replace(/\+/g, ' '));
+    } catch {}
+
+    if (isSensitiveQueryParam(decodedKey)) {
+      if (REDACTED_MARKER_RE.test(rawVal)) return part;
+      changed = true;
+      return `${rawKey}=[REDACTED]`;
+    }
+
+    if (depth < 2 && /%3d/i.test(rawVal) && /%26/i.test(rawVal)) {
+      try {
+        const decodedVal = decodeURIComponent(rawVal);
+        const scrubbedInner = scrubFormEncodedBody(decodedVal, depth + 1);
+        if (scrubbedInner !== decodedVal) {
+          changed = true;
+          const reencoded = encodeURIComponent(scrubbedInner)
+            .replace(/%5BREDACTED%5D/g, '[REDACTED]')
+            .replace(/%5BREDACTED_JWT%5D/g, '[REDACTED_JWT]')
+            .replace(/%5BREDACTED_JWE%5D/g, '[REDACTED_JWE]');
+          return `${rawKey}=${reencoded}`;
+        }
+      } catch {}
+    }
+
+    return part;
+  });
+
+  return changed ? outParts.join('&') : text;
+}
+
 function sanitizeRequest(req, exfilTokens) {
   if (!req || typeof req !== 'object') return req;
   const out = {
@@ -401,7 +471,8 @@ function sanitizeRequest(req, exfilTokens) {
   if (req.responseHeaders) out.responseHeaders = sanitizeHeaders(req.responseHeaders);
   if (req.responseHeadersExtra) out.responseHeadersExtra = sanitizeHeaders(req.responseHeadersExtra);
   if (typeof req.postData === 'string') {
-    out.postData = scrubExfilTokens(redactSensitiveText(scrubUrlsInText(req.postData, exfilTokens)), exfilTokens);
+    const formScrubbed = scrubFormEncodedBody(req.postData);
+    out.postData = scrubExfilTokens(redactSensitiveText(scrubUrlsInText(formScrubbed, exfilTokens)), exfilTokens);
   }
   if (req.initiator) out.initiator = sanitizeInitiator(req.initiator);
   if (Array.isArray(req.redirectChain)) {
