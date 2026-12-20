@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DevTools RE & Ad-Block Collector",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Captures CDP telemetry, DOM snapshots, scripts, and runtime state for ad-block development and reverse engineering.",
   "icons": {
     "16": "icons/icon-16.png",
