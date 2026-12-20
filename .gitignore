@@ -1,6 +1,7 @@
 # Dependencies & build output
 node_modules/
 dist/
+release/
 
 # Packed extensions & capture exports
 *.crx

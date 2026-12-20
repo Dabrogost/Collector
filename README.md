@@ -30,11 +30,21 @@ Requires Node.js 20+.
 npm install
 npm run build
 npm test
+npm run package   # builds, audits SW bundle, and writes release/collector-v<version>.zip + SHA256SUMS.txt
 ```
 
 ## Load in Chrome
 
-1. Run `npm run build` to generate `dist/`.
+### Option A: Download a Prebuilt Release
+
+1. Download `collector-vX.Y.Z.zip` from [GitHub Releases](https://github.com/Dabrogost/Collector/releases) and unzip it into a folder.
+2. Open `chrome://extensions` and enable **Developer mode**.
+3. Click **Load unpacked** and select the unzipped folder.
+4. Click the **Open RE Collector** toolbar icon to open the Side Panel.
+
+### Option B: Build from Source
+
+1. Run `npm install` and `npm run build` to generate `dist/`.
 2. Open `chrome://extensions` and enable **Developer mode**.
 3. Click **Load unpacked** and select `dist/`.
 4. Click the **Open RE Collector** toolbar icon to open the Side Panel.
@@ -63,11 +73,14 @@ google-chrome --silent-debugger-extension-api
 - **Snapshot DOM:** Captures rendered DOM, CDP tree, overlays/listeners/CSS, screenshot, globals diff, extended storage, and hook events on demand.
 - **Stop:** Takes a final snapshot, detaches the debugger, and persists the session in IndexedDB.
 - **Export:** Click **Folder** to write directly to a chosen root directory (File System Access API) or **ZIP** to download an archive.
+- **Sanitize / Redact for sharing:** Export-time toggle that leaves the raw IndexedDB session intact while redacting cookies, auth/session/token/IP headers, storage values, JWTs/JWEs, emails, extension IDs, sensitive query params, audit URLs, embedded body URLs, and omitting the viewport screenshot.
 
 ## Export Bundle Layout
 
 ```text
 <hostname>/<YYYY-MM-DD_HH-mm-ss>/
+├── README.md                 # points humans and AI agents straight to INDEX.json
+├── INDEX.json                # machine-readable manifest, blockedRequests, and highlights
 ├── meta.json
 ├── summary.md
 ├── dom/
@@ -75,14 +88,14 @@ google-chrome --silent-debugger-extension-api
 │   ├── rendered.html
 │   ├── cdp-tree.json
 │   ├── overlays.json
-│   ├── screenshot.webp       # captured when screenshot option is enabled
+│   ├── screenshot.webp       # captured when screenshot option is enabled (omitted when sanitized)
 │   └── mutations.jsonl       # included when MAIN-world hooks are enabled
 ├── filters/
 │   └── suggested-rules.txt   # tiered uBlock Origin / AdGuard filter & scriptlet draft
 ├── network/
 │   ├── kill-tree.json        # root-cause loader -> spawned scripts/iframes/sync chains
 │   ├── requests.har
-│   ├── requests.jsonl
+│   ├── requests.jsonl        # enriched with ts, bodyFile, gqlOps, and setCookies
 │   ├── websockets.jsonl      # included when WebSocket or SSE frames are captured
 │   └── bodies/<sha256-12>.<ext>
 ├── scripts/
@@ -92,11 +105,14 @@ google-chrome --silent-debugger-extension-api
     ├── adtech.json           # Prebid / GPT / consent CMP & tracker SDK state
     ├── audits.jsonl          # included when Chromium Audits issues are raised
     ├── console.jsonl
+    ├── decoded-tokens.jsonl  # decoded JWTs and base64 JSON/XML payloads
     ├── globals.json
     ├── privacy-intel.json    # fingerprinting, CNAME/shared-IP, DGA, ID leaks & attribution
     ├── storage.json
     ├── targets.json          # included when OOPIFs or workers are attached
-    └── unpacked.jsonl        # included when atob/TextDecoder/Blob/Worker hooks fire
+    ├── timeline.jsonl        # unified chronological event timeline
+    ├── unpacked.jsonl        # included when atob/TextDecoder/Blob/Worker hooks fire
+    └── unpacked-blobs/       # full runtime-unpacked payloads
 ```
 
 ## License
