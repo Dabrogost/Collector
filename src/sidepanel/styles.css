@@ -63,6 +63,11 @@ body {
   gap: 8px;
   padding: 10px;
   min-height: 100vh;
+  min-block-size: 100dvb;
+}
+
+.shell > * {
+  flex-shrink: 0;
 }
 
 .header {
@@ -361,12 +366,48 @@ input:focus-visible,
   text-overflow: ellipsis;
 }
 
+.bottom-split {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.split-resizer {
+  display: none;
+}
+
+.log-panel,
+.sessions-panel {
+  display: flex;
+  flex-direction: column;
+  resize: vertical;
+  overflow: hidden;
+  min-block-size: 96px;
+}
+
+.log-panel {
+  block-size: 136px;
+}
+
+.sessions-panel {
+  min-block-size: 140px;
+}
+
+.log-panel .section-head,
+.sessions-panel .section-head {
+  flex: 0 0 auto;
+}
+
 .activity-log {
   list-style: none;
   margin: 0;
   padding: 0;
-  max-height: 92px;
+  flex: 1 1 auto;
+  min-block-size: 0;
+  max-block-size: none;
   overflow-y: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -393,8 +434,12 @@ input:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 280px;
+  flex: 1 1 auto;
+  min-block-size: 0;
+  max-block-size: none;
   overflow-y: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
   scrollbar-width: thin;
 }
@@ -448,4 +493,71 @@ input:focus-visible,
   font-size: 11px;
   text-align: center;
   padding: 10px 4px;
+}
+
+@media (min-height: 740px) {
+  .shell {
+    block-size: 100dvb;
+    overflow-y: auto;
+  }
+
+  .bottom-split {
+    flex: 1 1 0;
+    min-block-size: 220px;
+    gap: 0;
+    --log-share: 50;
+  }
+
+  .log-panel {
+    flex: var(--log-share, 50) 1 0;
+    block-size: auto;
+    min-block-size: 96px;
+    resize: none;
+  }
+
+  .sessions-panel {
+    flex: calc(100 - var(--log-share, 50)) 1 0;
+    block-size: auto;
+    min-block-size: 96px;
+    resize: none;
+  }
+
+  .activity-log,
+  .sessions-list {
+    flex: 1 1 0;
+    min-block-size: 0;
+    max-block-size: none;
+  }
+
+  .split-resizer {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 10px;
+    cursor: row-resize;
+    touch-action: none;
+    user-select: none;
+  }
+
+  .split-resizer::before {
+    content: "";
+    width: 34px;
+    height: 3px;
+    border-radius: 999px;
+    background: var(--border);
+    transition: background-color 120ms ease, width 120ms ease;
+  }
+
+  .split-resizer:hover::before,
+  .split-resizer:focus-visible::before,
+  .split-resizer.is-dragging::before {
+    background: var(--accent);
+    width: 48px;
+  }
+
+  .split-resizer:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -1px;
+    border-radius: 4px;
+  }
 }

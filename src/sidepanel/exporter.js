@@ -487,13 +487,8 @@ export async function verifyDirectoryPermission(handle, requestIfNeeded = true) 
   return requested === 'granted';
 }
 
-async function writeBundleFileToDir(rootDirHandle, relativePath, data) {
-  const parts = relativePath.split('/').filter(Boolean);
-  let dir = rootDirHandle;
-  for (let i = 0; i < parts.length - 1; i += 1) {
-    dir = await dir.getDirectoryHandle(parts[i], { create: true });
-  }
-  const fileHandle = await dir.getFileHandle(parts[parts.length - 1], { create: true });
+async function writeFileToDirHandle(dirHandle, fileName, data) {
+  const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
   const writable = await fileHandle.createWritable();
   try {
     await writable.write(data);
@@ -503,10 +498,112 @@ async function writeBundleFileToDir(rootDirHandle, relativePath, data) {
 }
 
 /**
+ * Write a Map<relativePath, string | Uint8Array> into rootDirHandle using cached subdirectory
+ * handles and a bounded concurrent worker pool, writing README.md and INDEX.json strictly last
+ * as completion sentinels.
+ */
+export async function writeFilesToDirectory(
+  rootDirHandle,
+  files,
+  { concurrency = 6, onProgress = null } = {},
+) {
+  const entries = Array.from(files.entries());
+  const total = entries.length;
+  if (total === 0) {
+    onProgress?.({ written: 0, total: 0 });
+    return;
+  }
+
+  // Split sentinel files so README.md and INDEX.json always land after every other file succeeds
+  const mainEntries = [];
+  const sentinelOrder = ['README.md', 'INDEX.json'];
+  const sentinelMap = new Map();
+  for (const entry of entries) {
+    if (sentinelOrder.includes(entry[0])) {
+      sentinelMap.set(entry[0], entry[1]);
+    } else {
+      mainEntries.push(entry);
+    }
+  }
+  const sentinelEntries = sentinelOrder
+    .filter((k) => sentinelMap.has(k))
+    .map((k) => [k, sentinelMap.get(k)]);
+
+  // Pre-resolve and cache every unique subdirectory handle in depth order before parallel writes
+  const dirPaths = new Set();
+  for (const [relPath] of entries) {
+    const parts = relPath.split('/').filter(Boolean);
+    for (let i = 1; i < parts.length; i += 1) {
+      dirPaths.add(parts.slice(0, i).join('/'));
+    }
+  }
+  const sortedDirPaths = Array.from(dirPaths).sort((a, b) => {
+    const depthDiff = a.split('/').length - b.split('/').length;
+    return depthDiff !== 0 ? depthDiff : a.localeCompare(b);
+  });
+  const dirCache = new Map([['', rootDirHandle]]);
+  for (const dirPath of sortedDirPaths) {
+    const parts = dirPath.split('/');
+    const parentKey = parts.slice(0, -1).join('/');
+    const parentHandle = dirCache.get(parentKey);
+    const childHandle = await parentHandle.getDirectoryHandle(parts[parts.length - 1], {
+      create: true,
+    });
+    dirCache.set(dirPath, childHandle);
+  }
+
+  let written = 0;
+  onProgress?.({ written: 0, total });
+
+  if (mainEntries.length > 0) {
+    const poolSize = Math.min(Math.max(1, Math.floor(concurrency) || 1), mainEntries.length);
+    let cursor = 0;
+    let firstError = null;
+
+    const worker = async () => {
+      while (!firstError) {
+        const idx = cursor;
+        if (idx >= mainEntries.length) return;
+        cursor += 1;
+        const [relPath, content] = mainEntries[idx];
+        const parts = relPath.split('/').filter(Boolean);
+        const dirKey = parts.slice(0, -1).join('/');
+        const fileName = parts[parts.length - 1];
+        const dirHandle = dirCache.get(dirKey);
+        try {
+          await writeFileToDirHandle(dirHandle, fileName, content);
+          written += 1;
+          onProgress?.({ written, total, relPath });
+        } catch (err) {
+          if (!firstError) firstError = err;
+          return;
+        }
+      }
+    };
+
+    const workers = [];
+    for (let i = 0; i < poolSize; i += 1) {
+      workers.push(worker());
+    }
+    await Promise.allSettled(workers);
+    if (firstError) throw firstError;
+  }
+
+  for (const [relPath, content] of sentinelEntries) {
+    await writeFileToDirHandle(rootDirHandle, relPath, content);
+    written += 1;
+    onProgress?.({ written, total, relPath });
+  }
+}
+
+/**
  * Export a saved session directly into `<pickedRoot>/<hostname>/<timestamp>/...`.
  * Must be called from the Side Panel context.
  */
-export async function exportSessionToFolder(sessionId, { sanitize = false } = {}) {
+export async function exportSessionToFolder(
+  sessionId,
+  { sanitize = false, concurrency = 6, onProgress = null } = {},
+) {
   let handle = await getSavedExportDirectory();
   if (!handle) {
     handle = await pickExportDirectory();
@@ -527,9 +624,7 @@ export async function exportSessionToFolder(sessionId, { sanitize = false } = {}
     const hostDir = await handle.getDirectoryHandle(hostnameSegment, { create: true });
     const sessionDir = await hostDir.getDirectoryHandle(timestampSegment, { create: true });
 
-    for (const [relPath, content] of files.entries()) {
-      await writeBundleFileToDir(sessionDir, relPath, content);
-    }
+    await writeFilesToDirectory(sessionDir, files, { concurrency, onProgress });
 
     return {
       folderName: handle.name,

@@ -9,6 +9,11 @@ import {
 } from './exporter.js';
 
 const UI_OPTIONS_KEY = 'uiOptions';
+const UI_SPLIT_RATIO_KEY = 'uiSplitRatio';
+const SPLIT_DEFAULT_RATIO = 50;
+const SPLIT_MIN_RATIO = 15;
+const SPLIT_MAX_RATIO = 85;
+const SPLIT_MIN_PANEL_PX = 96;
 const PANEL_PORT_NAME = 're-collector-panel';
 
 const el = {
@@ -35,6 +40,8 @@ const el = {
   optSanitizeExport: document.getElementById('opt-sanitize-export'),
   btnPickFolder: document.getElementById('btn-pick-folder'),
   exportFolderLabel: document.getElementById('export-folder-label'),
+  bottomSplit: document.getElementById('bottom-split'),
+  splitResizer: document.getElementById('split-resizer'),
   activityLog: document.getElementById('activity-log'),
   btnClearLog: document.getElementById('btn-clear-log'),
   sessionsCount: document.getElementById('sessions-count'),
@@ -46,6 +53,25 @@ let panelPort = null;
 let currentState = 'idle';
 let currentActiveSessionId = null;
 let clearAllConfirmUntil = 0;
+let currentSplitRatio = SPLIT_DEFAULT_RATIO;
+
+function applySplitRatio(ratio) {
+  const numeric = Number(ratio);
+  const clamped = Number.isFinite(numeric)
+    ? Math.min(SPLIT_MAX_RATIO, Math.max(SPLIT_MIN_RATIO, numeric))
+    : SPLIT_DEFAULT_RATIO;
+  currentSplitRatio = clamped;
+  if (el.bottomSplit) {
+    el.bottomSplit.style.setProperty('--log-share', clamped.toFixed(2));
+  }
+  if (el.splitResizer) {
+    el.splitResizer.setAttribute('aria-valuenow', String(Math.round(clamped)));
+  }
+}
+
+async function saveSplitRatio() {
+  await setSetting(UI_SPLIT_RATIO_KEY, currentSplitRatio);
+}
 
 function isCapturableUrl(url) {
   if (!url || typeof url !== 'string') return false;
@@ -108,6 +134,8 @@ async function loadOptionsFromDb() {
     el.optMaxBodyMb.value = String(clamped);
     el.optSanitizeExport.checked = Boolean(saved.sanitizeExport);
   }
+  const savedSplitRatio = await getSetting(UI_SPLIT_RATIO_KEY, SPLIT_DEFAULT_RATIO);
+  applySplitRatio(savedSplitRatio);
 }
 
 async function refreshFolderLabel() {
@@ -243,9 +271,15 @@ async function refreshSessions() {
       btnFolder.addEventListener('click', async () => {
         hideError();
         btnFolder.disabled = true;
+        btnFolder.textContent = 'Preparing...';
         try {
           const sanitize = Boolean(el.optSanitizeExport.checked);
-          const info = await exportSessionToFolder(sess.id, { sanitize });
+          const info = await exportSessionToFolder(sess.id, {
+            sanitize,
+            onProgress: ({ written, total }) => {
+              btnFolder.textContent = `${written}/${total}`;
+            },
+          });
           await refreshFolderLabel();
           appendLog(
             `Exported ${info.fileCount} files${sanitize ? ' (sanitized)' : ''} to ${info.folderName}/${info.relativePath}`,
@@ -255,6 +289,7 @@ async function refreshSessions() {
           appendLog(`Folder export failed: ${err.message}`, 'error');
         } finally {
           await refreshFolderLabel();
+          btnFolder.textContent = 'Folder';
           btnFolder.disabled = false;
         }
       });
@@ -266,6 +301,7 @@ async function refreshSessions() {
       btnZip.addEventListener('click', async () => {
         hideError();
         btnZip.disabled = true;
+        btnZip.textContent = 'Zipping...';
         try {
           const sanitize = Boolean(el.optSanitizeExport.checked);
           const info = await exportSessionToZip(sess.id, { sanitize });
@@ -274,6 +310,7 @@ async function refreshSessions() {
           showError(err.message);
           appendLog(`ZIP export failed: ${err.message}`, 'error');
         } finally {
+          btnZip.textContent = 'ZIP';
           btnZip.disabled = false;
         }
       });
@@ -440,6 +477,79 @@ chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
     updateIdleTargetTabUrl();
   }
 });
+
+function setupSplitResizer() {
+  const resizer = el.splitResizer;
+  const container = el.bottomSplit;
+  if (!resizer || !container) return;
+
+  let isDragging = false;
+
+  const updateFromClientY = (clientY) => {
+    const containerRect = container.getBoundingClientRect();
+    const resizerHeight = resizer.getBoundingClientRect().height;
+    const available = containerRect.height - resizerHeight;
+    if (available <= 0) return;
+
+    const rawTop = clientY - containerRect.top - resizerHeight / 2;
+    const minTop = Math.max((available * SPLIT_MIN_RATIO) / 100, SPLIT_MIN_PANEL_PX);
+    const maxTop = Math.min((available * SPLIT_MAX_RATIO) / 100, available - SPLIT_MIN_PANEL_PX);
+    const clampedTop = maxTop >= minTop
+      ? Math.min(maxTop, Math.max(minTop, rawTop))
+      : available / 2;
+
+    applySplitRatio((clampedTop / available) * 100);
+  };
+
+  resizer.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    isDragging = true;
+    resizer.classList.add('is-dragging');
+    document.body.style.userSelect = 'none';
+    resizer.setPointerCapture(ev.pointerId);
+  });
+
+  resizer.addEventListener('pointermove', (ev) => {
+    if (!isDragging) return;
+    updateFromClientY(ev.clientY);
+  });
+
+  const endDrag = (ev) => {
+    if (!isDragging) return;
+    isDragging = false;
+    resizer.classList.remove('is-dragging');
+    document.body.style.userSelect = '';
+    if (resizer.hasPointerCapture(ev.pointerId)) {
+      resizer.releasePointerCapture(ev.pointerId);
+    }
+    saveSplitRatio().catch(() => {});
+  };
+
+  resizer.addEventListener('pointerup', endDrag);
+  resizer.addEventListener('pointercancel', endDrag);
+
+  resizer.addEventListener('dblclick', () => {
+    applySplitRatio(SPLIT_DEFAULT_RATIO);
+    saveSplitRatio().catch(() => {});
+  });
+
+  resizer.addEventListener('keydown', (ev) => {
+    let nextRatio = null;
+    if (ev.key === 'ArrowUp') nextRatio = currentSplitRatio - 5;
+    else if (ev.key === 'ArrowDown') nextRatio = currentSplitRatio + 5;
+    else if (ev.key === 'Home') nextRatio = SPLIT_MIN_RATIO;
+    else if (ev.key === 'End') nextRatio = SPLIT_MAX_RATIO;
+    else if (ev.key === 'Enter' || ev.key === '0') nextRatio = SPLIT_DEFAULT_RATIO;
+    if (nextRatio === null) return;
+
+    ev.preventDefault();
+    applySplitRatio(nextRatio);
+    saveSplitRatio().catch(() => {});
+  });
+}
+
+setupSplitResizer();
 
 async function init() {
   await loadOptionsFromDb();

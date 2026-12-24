@@ -103,21 +103,36 @@
       </div>
     </section>
 
-    <section class="panel log-panel" aria-label="Activity log">
-      <div class="section-head">
-        <h2>Activity Log</h2>
-        <button id="btn-clear-log" type="button" class="btn-link">Clear</button>
-      </div>
-      <ul id="activity-log" class="activity-log"></ul>
-    </section>
+    <div id="bottom-split" class="bottom-split">
+      <section class="panel log-panel" aria-label="Activity log">
+        <div class="section-head">
+          <h2>Activity Log</h2>
+          <button id="btn-clear-log" type="button" class="btn-link">Clear</button>
+        </div>
+        <ul id="activity-log" class="activity-log"></ul>
+      </section>
 
-    <section class="panel sessions-panel" aria-label="Saved sessions">
-      <div class="section-head">
-        <h2>Saved Sessions (<span id="sessions-count">0</span>)</h2>
-        <button id="btn-clear-all" type="button" class="btn btn-sm btn-danger-outline">Clear All</button>
-      </div>
-      <div id="sessions-list" class="sessions-list"></div>
-    </section>
+      <div
+        id="split-resizer"
+        class="split-resizer"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize activity log and saved sessions"
+        aria-valuemin="15"
+        aria-valuemax="85"
+        aria-valuenow="50"
+        tabindex="0"
+        title="Drag to resize (double-click to reset to 50/50)"
+      ></div>
+
+      <section class="panel sessions-panel" aria-label="Saved sessions">
+        <div class="section-head">
+          <h2>Saved Sessions (<span id="sessions-count">0</span>)</h2>
+          <button id="btn-clear-all" type="button" class="btn btn-sm btn-danger-outline">Clear All</button>
+        </div>
+        <div id="sessions-list" class="sessions-list"></div>
+      </section>
+    </div>
   </div>
 
   <script type="module" src="app.js"></script>
