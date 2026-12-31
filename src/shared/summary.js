@@ -166,6 +166,9 @@ export function generateSummaryMarkdown({
   lines.push('');
   lines.push(`- **URL:** \`${session?.url || 'N/A'}\``);
   lines.push(`- **Hostname:** \`${effectiveHost}\``);
+  if (session?.label) {
+    lines.push(`- **Run Label:** \`${mdCell(session.label)}\``);
+  }
   if (Array.isArray(session?.topNavigations) && session.topNavigations.length > 0) {
     lines.push(
       `- **Cross-Origin Top-Frame Redirects (${session.topNavigations.length}):** ${session.topNavigations.slice(0, 5).map((n) => `\`${mdCell(n.fromHost)}\` -> \`${mdCell(truncateString(n.toUrl, 120))}\``).join('; ')}`,
@@ -190,7 +193,16 @@ export function generateSummaryMarkdown({
   lines.push(`- **Child Targets (OOPIFs / Workers):** ${targetEvents.length}`);
   lines.push(`- **WebSocket / SSE Frames:** ${wsFramesCount}`);
   lines.push(`- **Viewport Screenshot:** ${latestSnapshot?.screenshotHash ? `dom/screenshot.${latestSnapshot.screenshotExt || 'webp'}` : 'Not captured'}`);
-  lines.push(`- **MAIN-world Hooks:** ${session?.options?.mainHooks ? 'Enabled' : 'Disabled'}`);
+  const hookModeLabel = session?.options?.mainHooks
+    ? (session.options.deepHooks ? 'Enabled (Deep)' : 'Enabled (Light)')
+    : 'Disabled';
+  lines.push(`- **MAIN-world Hooks:** ${hookModeLabel}`);
+  const adSlotAudit = latestSnapshot?.overlays?.adSlotAudit;
+  if (adSlotAudit && typeof adSlotAudit === 'object') {
+    lines.push(
+      `- **Ad-Slot Visibility Audit:** ${adSlotAudit.visibleCount ?? 0} visible, ${adSlotAudit.collapsedCount ?? 0} collapsed (body visible: ${adSlotAudit.bodyVisible ? 'yes' : 'no'}, adopted stylesheets: ${adSlotAudit.adoptedStyleSheetCount ?? 0})`,
+    );
+  }
   lines.push(
     `- **Storage:** ${Array.isArray(storage.cookies) ? storage.cookies.length : 0} cookies, ${storage.localStorage?.count ?? 0} localStorage, ${storage.sessionStorage?.count ?? 0} sessionStorage, ${idbList.length} IndexedDB DBs${idbList.length ? ` (${idbList.slice(0, 6).map((d) => d.name).join(', ')})` : ''}, ${cacheList.length} caches, ${swList.length} service workers`,
   );

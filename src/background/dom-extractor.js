@@ -318,6 +318,17 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
   const matches = [];
   const trackingPixels = [];
   const hiddenIframes = [];
+  const adVisibleSamples = [];
+  const adCollapsedSamples = [];
+  let adVisibleCount = 0;
+  let adCollapsedCount = 0;
+  const bodyVisible = Boolean(
+    document.body &&
+    bodyScroll &&
+    bodyScroll.display !== 'none' &&
+    globalThis.getComputedStyle(document.body).visibility !== 'hidden',
+  );
+  const adoptedStyleSheetCount = Number(document.adoptedStyleSheets?.length || 0);
 
   for (let i = 0; i < elements.length; i += 1) {
     const el = elements[i];
@@ -420,12 +431,36 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
 
     if (reasons.length === 0) continue;
 
+    const selector = buildSelector(el);
+    if (reasons.includes('ad_overlay_keyword') || reasons.includes('tag_ins')) {
+      const slotVisible = display !== 'none' && visibility !== 'hidden' && opacity > 0 && rect.width > 0 && rect.height > 0;
+      if (slotVisible) {
+        adVisibleCount += 1;
+        if (adVisibleSamples.length < 15) {
+          adVisibleSamples.push({
+            selector,
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+            display,
+          });
+        }
+      } else {
+        adCollapsedCount += 1;
+        if (adCollapsedSamples.length < 15) {
+          adCollapsedSamples.push({
+            selector,
+            display,
+          });
+        }
+      }
+    }
+
     matches.push({
       _score: scoreMatch(reasons, viewportCoverageRatio),
       tag: tag.toLowerCase(),
       id: trunc(idVal, 200),
       classes: classVal ? classVal.trim().split(/\\s+/).slice(0, 20) : [],
-      selector: buildSelector(el),
+      selector,
       inShadowDom,
       reasons,
       computed: {
@@ -471,6 +506,14 @@ const OVERLAY_SCAN_EXPRESSION = `(() => {
     totalRawMatches: matches.length,
     viewport: { width: vw, height: vh },
     scrollLock,
+    adSlotAudit: {
+      bodyVisible,
+      adoptedStyleSheetCount,
+      visibleCount: adVisibleCount,
+      collapsedCount: adCollapsedCount,
+      visibleSamples: adVisibleSamples,
+      collapsedSamples: adCollapsedSamples,
+    },
     candidates: topCandidates,
     trackingElements: {
       pixels: trackingPixels,

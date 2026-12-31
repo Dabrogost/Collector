@@ -188,7 +188,7 @@ function scrubLightText(text) {
     .replace(JWE_RE, '[REDACTED_JWE]')
     .replace(JWT_RE, '[REDACTED_JWT]')
     .replace(EMAIL_RE, '[REDACTED_EMAIL]')
-    .replace(EXT_ID_RE, 'chrome-extension://[REDACTED_EXT_ID]/');
+    .replace(EXT_ID_RE, 'chrome-extension://redacted-ext-id/');
 }
 
 /**

@@ -421,6 +421,26 @@ export function formatDuration(ms) {
 }
 
 /**
+ * Normalize an optional user-supplied run label (e.g. "baseline", "filtered", "no-hooks")
+ * into a filesystem-safe, lowercase token. Returns '' when empty or reserved.
+ * @param {string} raw
+ * @param {number} [maxLen=32]
+ * @returns {string}
+ */
+export function sanitizeRunLabel(raw, maxLen = 32) {
+  let clean = String(raw ?? '').trim().toLowerCase();
+  if (!clean) return '';
+  clean = clean.replace(/[^a-z0-9_-]+/g, '-');
+  clean = clean.replace(/-{2,}/g, '-');
+  clean = clean.replace(/^[-_]+|[-_]+$/g, '');
+  if (clean.length > maxLen) {
+    clean = clean.slice(0, maxLen).replace(/[-_]+$/g, '');
+  }
+  if (!clean || WINDOWS_RESERVED_RE.test(clean)) return '';
+  return clean;
+}
+
+/**
  * Merge child target lifecycle events (`attached`, `navigated`, `updated`) into
  * one consolidated record per child target with its latest non-empty URL/title.
  * @param {object[]} events

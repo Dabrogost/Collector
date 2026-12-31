@@ -74,7 +74,11 @@
       <div class="options-list">
         <label class="checkbox-row" for="opt-main-hooks">
           <input id="opt-main-hooks" type="checkbox">
-          <span>Enable MAIN-world hooks <small>(may be detected by anti-tamper)</small></span>
+          <span>Enable MAIN-world hooks <small>(light: DOM, unpack, bait, popups)</small></span>
+        </label>
+        <label class="checkbox-row checkbox-sub" for="opt-deep-hooks">
+          <input id="opt-deep-hooks" type="checkbox" disabled>
+          <span>Deep JS hooks <small>(eval, fetch, XHR — may break direct eval)</small></span>
         </label>
         <label class="checkbox-row" for="opt-skip-binary">
           <input id="opt-skip-binary" type="checkbox" checked>
@@ -91,6 +95,37 @@
         <div class="number-row">
           <label for="opt-max-body-mb">Max body size (MB)</label>
           <input id="opt-max-body-mb" type="number" min="1" max="50" step="1" value="3">
+        </div>
+        <div class="label-row">
+          <label for="opt-run-label">Run label</label>
+          <div id="run-label-combo" class="run-label-combo">
+            <input
+              id="opt-run-label"
+              type="text"
+              maxlength="32"
+              autocomplete="off"
+              role="combobox"
+              aria-autocomplete="list"
+              aria-expanded="false"
+              aria-controls="run-label-menu"
+              placeholder="e.g. baseline, filtered"
+            >
+            <button
+              id="btn-run-label-toggle"
+              type="button"
+              class="run-label-toggle"
+              aria-label="Show run label presets"
+              tabindex="-1"
+            >▾</button>
+            <div id="run-label-menu" class="run-label-menu" role="listbox" aria-label="Run label presets" hidden>
+              <button type="button" class="run-label-option" role="option" data-value="baseline">baseline</button>
+              <button type="button" class="run-label-option" role="option" data-value="filtered">filtered</button>
+              <button type="button" class="run-label-option" role="option" data-value="unblocked">unblocked</button>
+              <button type="button" class="run-label-option" role="option" data-value="blocked">blocked</button>
+              <button type="button" class="run-label-option" role="option" data-value="no-hooks">no-hooks</button>
+              <button type="button" class="run-label-option run-label-option-clear" role="option" data-value="">Clear label</button>
+            </div>
+          </div>
         </div>
         <label class="checkbox-row" for="opt-sanitize-export">
           <input id="opt-sanitize-export" type="checkbox">
@@ -129,6 +164,13 @@
         <div class="section-head">
           <h2>Saved Sessions (<span id="sessions-count">0</span>)</h2>
           <button id="btn-clear-all" type="button" class="btn btn-sm btn-danger-outline">Clear All</button>
+        </div>
+        <div id="diff-bar" class="diff-bar" hidden>
+          <span id="diff-selection-label" class="diff-label">Select 2 sessions to diff</span>
+          <div class="diff-actions">
+            <button id="btn-diff-folder" type="button" class="btn btn-sm btn-accent" disabled>Diff Folder</button>
+            <button id="btn-diff-zip" type="button" class="btn btn-sm" disabled>Diff ZIP</button>
+          </div>
         </div>
         <div id="sessions-list" class="sessions-list"></div>
       </section>

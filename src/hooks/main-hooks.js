@@ -1,11 +1,17 @@
 (() => {
   const HOOK_SYMBOL = Symbol.for('__devtools_re_collector_hooks_v1__');
+  const HOOK_CONFIG_SYMBOL = Symbol.for('__devtools_re_collector_hook_config_v1__');
   const INTERNAL_SYM = Symbol.for('__devtools_re_collector_internal__');
   const INTERNAL_SCAN_SYM = Symbol.for('__devtools_re_collector_internal_scan__');
   try {
     if (globalThis.frameElement && globalThis.frameElement[INTERNAL_SYM]) return;
   } catch {}
   if (globalThis[HOOK_SYMBOL]) return;
+  const hookConfig =
+    globalThis[HOOK_CONFIG_SYMBOL] && typeof globalThis[HOOK_CONFIG_SYMBOL] === 'object'
+      ? globalThis[HOOK_CONFIG_SYMBOL]
+      : {};
+  const deepHooks = Boolean(hookConfig.deepHooks);
 
   const MAX_BUFFER = 8000;
   const MAX_STR = 1000;
@@ -143,16 +149,46 @@
       const isOverlayLike = hasFixedInline || isKeywordCandidate;
 
       if (isInterestingTag || isOverlayLike) {
+        const isScript = tag === 'script';
+        const dataSdk = isScript ? (node.getAttribute?.('data-sdk') || '') : '';
+        const hasNoWpRocket = isScript ? Boolean(node.hasAttribute?.('nowprocket')) : false;
+        const onloadAttr = isScript ? (node.getAttribute?.('onload') || '') : '';
+        const onerrorAttr = isScript ? (node.getAttribute?.('onerror') || '') : '';
         pushEvent('mutation', 'dom_insert', {
           tag,
           id: trunc(id, 120),
           className: trunc(className, 200),
           src: trunc(node.getAttribute?.('src') || '', 500),
           href: trunc(node.getAttribute?.('href') || '', 500),
-          inlineLength: tag === 'script' ? (node.textContent || '').length : undefined,
-          textPreview: tag === 'script' ? trunc((node.textContent || '').trim(), 240) : undefined,
+          inlineLength: isScript ? (node.textContent || '').length : undefined,
+          textPreview: isScript ? trunc((node.textContent || '').trim(), 240) : undefined,
+          ...(dataSdk ? { dataSdk: trunc(dataSdk, 80) } : {}),
+          ...(hasNoWpRocket ? { nowprocket: true } : {}),
+          ...(onloadAttr ? { onloadLength: onloadAttr.length, onloadPreview: trunc(onloadAttr.trim(), 240) } : {}),
+          ...(onerrorAttr ? { onerrorLength: onerrorAttr.length, onerrorPreview: trunc(onerrorAttr.trim(), 240) } : {}),
+          ...(isScript ? { stack: captureCallerStack(3) } : {}),
           overlayLike: isOverlayLike,
         });
+
+        if (isScript) {
+          for (const [attrName, attrVal] of [['onload', onloadAttr], ['onerror', onerrorAttr]]) {
+            if (!attrVal || attrVal.length < 256) continue;
+            if (attrVal.length < 512 && !UNPACK_SIGNAL_RE.test(attrVal)) continue;
+            const dedupeKey = `script_attr:${attrName}:${node.getAttribute?.('src') || ''}:${attrVal.length}:${attrVal.slice(0, 64)}`;
+            if (!allowDedupe(dedupeKey, 5)) continue;
+            const full = takeUnpackFullText(attrVal);
+            pushEvent('hook', 'unpack_script_attr', {
+              api: `script_${attrName}`,
+              attr: attrName,
+              src: trunc(node.getAttribute?.('src') || '', 300),
+              dataSdk: trunc(dataSdk, 80),
+              length: attrVal.length,
+              preview: trunc(attrVal, MAX_STR),
+              ...(full ? { fullText: full.text, fullTruncated: full.truncated } : {}),
+              stack: captureCallerStack(3),
+            });
+          }
+        }
       }
 
       if (
@@ -237,23 +273,25 @@
     },
   });
 
-  // 3. eval wrapper
-  const origEval = globalThis.eval;
-  globalThis.eval = new Proxy(origEval, {
-    apply(target, thisArg, argArray) {
-      try {
-        const code = argArray[0];
-        if (typeof code === 'string') {
-          pushEvent('hook', 'eval', {
-            length: code.length,
-            preview: trunc(code, MAX_STR),
-            stack: captureCallerStack(2),
-          });
-        }
-      } catch {}
-      return Reflect.apply(target, thisArg, argArray);
-    },
-  });
+  // 3. eval wrapper (deep hooks only — preserves direct eval lexical scope by default)
+  if (deepHooks) {
+    const origEval = globalThis.eval;
+    globalThis.eval = new Proxy(origEval, {
+      apply(target, thisArg, argArray) {
+        try {
+          const code = argArray[0];
+          if (typeof code === 'string') {
+            pushEvent('hook', 'eval', {
+              length: code.length,
+              preview: trunc(code, MAX_STR),
+              stack: captureCallerStack(2),
+            });
+          }
+        } catch {}
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    });
+  }
 
   // 4. Function constructor wrapper
   const OrigFunction = globalThis.Function;
@@ -284,8 +322,8 @@
     },
   });
 
-  // 5. fetch wrapper
-  if (typeof globalThis.fetch === 'function') {
+  // 5. fetch wrapper (deep hooks only — CDP Network.requestWillBeSent captures fetch natively)
+  if (deepHooks && typeof globalThis.fetch === 'function') {
     const origFetch = globalThis.fetch;
     globalThis.fetch = new Proxy(origFetch, {
       apply(target, thisArg, argArray) {
@@ -305,8 +343,8 @@
     });
   }
 
-  // 6. XMLHttpRequest.prototype.open wrapper
-  if (typeof globalThis.XMLHttpRequest === 'function' && globalThis.XMLHttpRequest.prototype?.open) {
+  // 6. XMLHttpRequest.prototype.open wrapper (deep hooks only — CDP captures XHR natively)
+  if (deepHooks && typeof globalThis.XMLHttpRequest === 'function' && globalThis.XMLHttpRequest.prototype?.open) {
     const origXhrOpen = globalThis.XMLHttpRequest.prototype.open;
     globalThis.XMLHttpRequest.prototype.open = new Proxy(origXhrOpen, {
       apply(target, thisArg, argArray) {

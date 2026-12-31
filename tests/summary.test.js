@@ -666,4 +666,43 @@ describe('summary.js & bundle layout', () => {
     assert.match(hijackMd, /# RE & Ad-Block Summary: catflix\.mov/);
     assert.match(hijackMd, /\*\*Cross-Origin Top-Frame Redirects \(1\):\*\* `catflix\.mov` -> `https:\/\/heroora\.com\/arrow\.html`/);
   });
+
+  it('includes run label, hook mode, and adSlotAudit in meta.json, timestampSegment, and summary.md', () => {
+    const bundle = buildBundleFiles({
+      session: {
+        id: 'sess_labeled',
+        url: 'https://example.com/',
+        hostname: 'example.com',
+        initialHostname: 'example.com',
+        label: 'filtered',
+        startedAt: Date.UTC(2026, 4, 1, 12, 0, 0),
+        endedAt: Date.UTC(2026, 4, 1, 12, 0, 10),
+        status: 'completed',
+        options: { mainHooks: true, deepHooks: false },
+      },
+      requests: [],
+      scripts: [],
+      events: [],
+      latestSnapshot: {
+        overlays: {
+          adSlotAudit: {
+            bodyVisible: true,
+            adoptedStyleSheetCount: 3,
+            visibleCount: 1,
+            collapsedCount: 4,
+            visibleSamples: [{ selector: '#banner', width: 300, height: 250, display: 'block' }],
+            collapsedSamples: [{ selector: '.ad-slot', display: 'none' }],
+          },
+        },
+      },
+      sanitize: false,
+    });
+    assert.match(bundle.timestampSegment, /_filtered$/);
+    const meta = JSON.parse(bundle.files.get('meta.json'));
+    assert.equal(meta.label, 'filtered');
+    const md = bundle.files.get('summary.md');
+    assert.match(md, /\*\*Run Label:\*\* `filtered`/);
+    assert.match(md, /\*\*MAIN-world Hooks:\*\* Enabled \(Light\)/);
+    assert.match(md, /\*\*Ad-Slot Visibility Audit:\*\* 1 visible, 4 collapsed \(body visible: yes, adopted stylesheets: 3\)/);
+  });
 });

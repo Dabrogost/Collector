@@ -2,6 +2,7 @@ import {
   sha256Hex,
   base64ToBytes,
   sanitizeHostname,
+  sanitizeRunLabel,
   truncateString,
   safeSerialize,
 } from '../shared/util.js';
@@ -107,6 +108,13 @@ function patchActiveSession(sessionId, updaterFn) {
 
 function isInternalCollectorScriptUrl(url) {
   return String(url || '').startsWith('__devtools_re_collector_internal__/');
+}
+
+export function isPreSessionReplayedEvent(activeSession, rawTimestamp) {
+  if (!activeSession?.reload) return false;
+  if (typeof rawTimestamp !== 'number' || !Number.isFinite(rawTimestamp)) return false;
+  if (typeof activeSession.startedAt !== 'number' || !Number.isFinite(activeSession.startedAt)) return false;
+  return Math.round(rawTimestamp) < activeSession.startedAt;
 }
 
 function flattenInitiator(initiator) {
@@ -344,11 +352,12 @@ function formatCallFrames(stackTrace) {
   }));
 }
 
-async function loadTaggedMainHooksSource() {
+async function loadTaggedMainHooksSource({ deepHooks = false } = {}) {
   const hookUrl = chrome.runtime.getURL('hooks/main-hooks.js');
   const response = await fetch(hookUrl);
   const rawSource = await response.text();
-  return `${rawSource}\n//# sourceURL=${INTERNAL_SOURCE_PREFIX}main-hooks.js`;
+  const configPrelude = `globalThis[Symbol.for('__devtools_re_collector_hook_config_v1__')] = { deepHooks: ${Boolean(deepHooks)} };\n`;
+  return `${configPrelude}${rawSource}\n//# sourceURL=${INTERNAL_SOURCE_PREFIX}main-hooks.js`;
 }
 
 export async function detachCapture(tabId) {
@@ -385,8 +394,13 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
 
   const hostname = sanitizeHostname(getHostname(tab.url) || 'unknown-host');
   const startedAt = Date.now();
+  const mainHooks = Boolean(options?.mainHooks);
+  const deepHooks = Boolean(mainHooks && options?.deepHooks);
+  const runLabel = sanitizeRunLabel(options?.runLabel || '');
   const normalizedOptions = {
-    mainHooks: Boolean(options?.mainHooks),
+    mainHooks,
+    deepHooks,
+    runLabel,
     maxBodyMb: Math.min(50, Math.max(1, Number(options?.maxBodyMb) || 3)),
     skipBinaryMedia: options?.skipBinaryMedia !== false,
     captureScreenshot: options?.captureScreenshot !== false,
@@ -399,6 +413,7 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
     url: tab.url || '',
     title: tab.title || '',
     hostname,
+    label: runLabel,
     initialUrl: tab.url || '',
     initialHostname: hostname,
     finalUrl: tab.url || '',
@@ -443,6 +458,7 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
       url: tab.url || '',
       mainFrameId: null,
       hasInitialHtml: false,
+      reload: Boolean(reload),
       options: normalizedOptions,
       startedAt,
     });
@@ -452,6 +468,13 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
       maxResourceBufferSize: 10000000,
     });
     await sendCdp(tabId, 'Page.enable');
+    if (reload) {
+      try {
+        await sendCdp(tabId, 'Runtime.discardConsoleEntries');
+      } catch {
+        // Non-fatal if Runtime.discardConsoleEntries is unsupported before Runtime.enable
+      }
+    }
     await sendCdp(tabId, 'Runtime.enable');
     await sendCdp(tabId, 'Debugger.enable');
     // Guardrail 3: immediately neutralize debugger; anti-RE pauses
@@ -526,9 +549,17 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
 
     if (normalizedOptions.mainHooks) {
       try {
-        const source = await loadTaggedMainHooksSource();
+        const source = await loadTaggedMainHooksSource({ deepHooks: normalizedOptions.deepHooks });
         await sendCdp(tabId, 'Page.addScriptToEvaluateOnNewDocument', { source });
         if (!reload) {
+          await chrome.scripting.executeScript({
+            target: { tabId },
+            func: (cfg) => {
+              globalThis[Symbol.for('__devtools_re_collector_hook_config_v1__')] = cfg;
+            },
+            args: [{ deepHooks: normalizedOptions.deepHooks }],
+            world: 'MAIN',
+          });
           await chrome.scripting.executeScript({
             target: { tabId },
             files: ['hooks/main-hooks.js'],
@@ -645,7 +676,7 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
         } catch {}
         if (active.options?.mainHooks) {
           try {
-            const hookSource = await loadTaggedMainHooksSource();
+            const hookSource = await loadTaggedMainHooksSource({ deepHooks: Boolean(active.options?.deepHooks) });
             await sendCdp(childDebuggee, 'Page.addScriptToEvaluateOnNewDocument', { source: hookSource });
             await sendCdp(childDebuggee, 'Runtime.evaluate', { expression: hookSource }).catch(() => {});
           } catch {}
@@ -899,6 +930,7 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
     }
 
     case 'Runtime.consoleAPICalled': {
+      if (isPreSessionReplayedEvent(active, params?.timestamp)) break;
       const level = params?.type || 'log';
       const argsPreview = (params?.args || []).map((arg) => formatRemoteObject(arg));
       const text = truncateString(argsPreview.join(' '), 1000);
@@ -925,6 +957,7 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
     }
 
     case 'Runtime.exceptionThrown': {
+      if (isPreSessionReplayedEvent(active, params?.timestamp)) break;
       const details = params?.exceptionDetails || {};
       const exc = details.exception || {};
       const text = truncateString(

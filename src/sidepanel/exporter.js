@@ -3,6 +3,7 @@ import {
   sanitizeHostname,
   sanitizeFilename,
   sanitizePathSegment,
+  sanitizeRunLabel,
   formatSessionTimestamp,
   mergeChildTargetEvents,
   truncateString,
@@ -18,6 +19,7 @@ import {
 import { buildKillTree } from '../shared/kill-tree.js';
 import { generateSuggestedFilters } from '../shared/filter-gen.js';
 import { sanitizeBundleInput } from '../shared/sanitizer.js';
+import { buildSessionDiff, renderSessionDiffMarkdown } from '../shared/session-diff.js';
 import {
   fnv64Hex,
   inferUnpackedExtension,
@@ -103,7 +105,10 @@ export function buildBundleFiles({
   const baseTimestamp = sanitizePathSegment(
     formatSessionTimestamp(effSession?.startedAt || Date.now()),
   );
-  const timestampSegment = sanitize ? `${baseTimestamp}_sanitized` : baseTimestamp;
+  const labelSegment = sanitizeRunLabel(effSession?.label || effSession?.options?.runLabel || '');
+  const timestampSegment = [baseTimestamp, labelSegment || null, sanitize ? 'sanitized' : null]
+    .filter(Boolean)
+    .join('_');
   const rootFolderName = `${hostnameSegment}/${timestampSegment}`;
 
   const files = new Map();
@@ -225,6 +230,7 @@ export function buildBundleFiles({
     url: effSession?.url || '',
     title: effSession?.title || '',
     hostname: effectiveHostname,
+    ...(labelSegment ? { label: labelSegment } : {}),
     initialUrl: effSession?.initialUrl || effSession?.url || '',
     ...(effSession?.finalUrl && effSession.finalUrl !== (effSession?.initialUrl || effSession?.url)
       ? { finalUrl: effSession.finalUrl, finalHostname: effSession.finalHostname || '' }
@@ -665,6 +671,123 @@ export async function exportSessionToZip(sessionId, { sanitize = false } = {}) {
   const zipped = zipSync(zipInput, { level: 6 });
   const blob = new Blob([zipped], { type: 'application/zip' });
   const downloadName = `${hostnameSegment}_${timestampSegment}.zip`;
+
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = downloadName;
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  }
+
+  return {
+    filename: downloadName,
+    bytes: zipped.byteLength,
+    fileCount: files.size,
+  };
+}
+
+/**
+ * Pure diff bundle builder returning `diff.json` and `diff.md` for two sessions.
+ */
+export function buildSessionDiffFiles({ baseline, comparison, sanitize = false }) {
+  const diff = buildSessionDiff({ baseline, comparison, sanitize });
+  const hostnameSegment = sanitizeHostname(
+    diff.comparison.hostname || diff.baseline.hostname || 'unknown-host',
+  );
+  const baseTs = sanitizePathSegment(
+    formatSessionTimestamp(baseline?.session?.startedAt || Date.now()),
+  );
+  const compTs = sanitizePathSegment(
+    formatSessionTimestamp(comparison?.session?.startedAt || Date.now()),
+  );
+  const baseLabel = sanitizeRunLabel(diff.baseline.label);
+  const compLabel = sanitizeRunLabel(diff.comparison.label);
+  const basePart = [baseTs, baseLabel || null].filter(Boolean).join('_');
+  const compPart = [compTs, compLabel || null].filter(Boolean).join('_');
+  const diffFolderName = `diff_${basePart}_vs_${compPart}${sanitize ? '_sanitized' : ''}`;
+
+  const files = new Map();
+  files.set('diff.json', JSON.stringify(diff, null, 2));
+  files.set('diff.md', renderSessionDiffMarkdown(diff));
+
+  return {
+    hostnameSegment,
+    diffFolderName,
+    rootFolderName: `${hostnameSegment}/${diffFolderName}`,
+    diff,
+    files,
+  };
+}
+
+async function loadOrderedSessionPair(idA, idB) {
+  const [dataA, dataB] = await Promise.all([loadFullSessionData(idA), loadFullSessionData(idB)]);
+  const tsA = Number(dataA?.session?.startedAt || 0);
+  const tsB = Number(dataB?.session?.startedAt || 0);
+  return tsA <= tsB
+    ? { baseline: dataA, comparison: dataB }
+    : { baseline: dataB, comparison: dataA };
+}
+
+/**
+ * Export a paired session diff into `<pickedRoot>/<hostname>/diff_<base>_vs_<comp>/`.
+ */
+export async function exportSessionDiffToFolder(idA, idB, { sanitize = false } = {}) {
+  let handle = await getSavedExportDirectory();
+  if (!handle) {
+    handle = await pickExportDirectory();
+  }
+  try {
+    const granted = await verifyDirectoryPermission(handle, true);
+    if (!granted) {
+      throw new Error('Write permission to the selected export folder was denied.');
+    }
+    const { baseline, comparison } = await loadOrderedSessionPair(idA, idB);
+    const { hostnameSegment, diffFolderName, rootFolderName, files } = buildSessionDiffFiles({
+      baseline,
+      comparison,
+      sanitize,
+    });
+    const hostDir = await handle.getDirectoryHandle(hostnameSegment, { create: true });
+    const diffDir = await hostDir.getDirectoryHandle(diffFolderName, { create: true });
+    await writeFilesToDirectory(diffDir, files);
+    return {
+      folderName: handle.name,
+      relativePath: rootFolderName,
+      fileCount: files.size,
+    };
+  } catch (err) {
+    if (err?.name === 'NotFoundError') {
+      await deleteSetting(EXPORT_DIR_SETTING_KEY).catch(() => {});
+      throw new Error('The previously selected export folder no longer exists or was moved. Please pick an export folder again.');
+    }
+    throw err;
+  }
+}
+
+/**
+ * Export a paired session diff as a ZIP download using fflate.zipSync.
+ */
+export async function exportSessionDiffToZip(idA, idB, { sanitize = false } = {}) {
+  const { baseline, comparison } = await loadOrderedSessionPair(idA, idB);
+  const { hostnameSegment, diffFolderName, rootFolderName, files } = buildSessionDiffFiles({
+    baseline,
+    comparison,
+    sanitize,
+  });
+
+  const zipInput = {};
+  for (const [relPath, content] of files.entries()) {
+    zipInput[`${rootFolderName}/${relPath}`] = strToU8(String(content ?? ''));
+  }
+  const zipped = zipSync(zipInput, { level: 6 });
+  const blob = new Blob([zipped], { type: 'application/zip' });
+  const downloadName = `${hostnameSegment}_${diffFolderName}.zip`;
 
   const objectUrl = URL.createObjectURL(blob);
   try {

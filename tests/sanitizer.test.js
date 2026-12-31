@@ -90,7 +90,8 @@ describe('sanitizer.js & sanitized bundle export', () => {
     assert.doesNotMatch(scrubbedJson, /BobReal/);
     assert.doesNotMatch(scrubbedJson, /abcdefghijklmnopabcdefghijklmnop/);
     assert.match(scrubbedJson, /"ok":true/);
-    assert.match(scrubbedJson, /\[REDACTED_EXT_ID\]/);
+    assert.match(scrubbedJson, /redacted-ext-id/);
+    assert.strictEqual(new URL('chrome-extension://redacted-ext-id/content.js').hostname, 'redacted-ext-id');
 
     // Vudu-style JSON string arrays & dotted account key
     const arrayJson = JSON.stringify({
@@ -465,9 +466,9 @@ describe('sanitizer.js & sanitized bundle export', () => {
     assert.doesNotMatch(consoleJsonl, /console_user@yahoo\.com/);
     assert.doesNotMatch(consoleJsonl, /abcd1234efgh5678/);
     assert.doesNotMatch(consoleJsonl, /abcdefghijklmnopabcdefghijklmnop/);
-    assert.match(consoleJsonl, /\[REDACTED_EXT_ID\]/);
+    assert.match(consoleJsonl, /redacted-ext-id/);
     assert.doesNotMatch(summaryMd, /abcdefghijklmnopabcdefghijklmnop/);
-    assert.match(summaryMd, /\[REDACTED_EXT_ID\]/);
+    assert.match(summaryMd, /redacted-ext-id/);
 
     assert.doesNotMatch(bundle.files.get('dom/initial.html'), /initial@yahoo\.com/);
     assert.doesNotMatch(bundle.files.get('dom/rendered.html'), /rendered@yahoo\.com/);

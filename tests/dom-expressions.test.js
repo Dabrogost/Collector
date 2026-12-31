@@ -241,4 +241,112 @@ describe('injected page expressions & main-hooks.js', () => {
     assert.equal(pmEvents[0].data.direction, 'incoming');
     assert.match(pmEvents[0].data.dataPreview, /com\.vudu\.player\.frame\.loaded/);
   });
+
+  it('keeps eval, fetch, and XHR.open native in default light mode and captures script attr payloads', async () => {
+    const hookSrc = await fs.readFile(resolve(rootDir, 'src/hooks/main-hooks.js'), 'utf8');
+    const origEval = function evalFn(s) { return s; };
+    const origFetch = function fetchFn() { return Promise.resolve({ ok: true }); };
+    function FakeXHR() {}
+    const origXhrOpen = function openFn() {};
+    FakeXHR.prototype.open = origXhrOpen;
+    let observerCb = null;
+    class FakeMutationObserver {
+      constructor(cb) { observerCb = cb; }
+      observe() {}
+      disconnect() {}
+    }
+    const sandbox = {
+      Symbol,
+      Map,
+      Set,
+      Object,
+      Array,
+      String,
+      Number,
+      Boolean,
+      Proxy,
+      Reflect,
+      Error,
+      JSON,
+      eval: origEval,
+      fetch: origFetch,
+      XMLHttpRequest: FakeXHR,
+      MutationObserver: FakeMutationObserver,
+      document: { documentElement: {} },
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(`${hookSrc}\n//# sourceURL=__devtools_re_collector_internal__/main-hooks.js`, sandbox);
+
+    assert.equal(sandbox.eval, origEval, 'eval must remain native in light mode');
+    assert.equal(sandbox.fetch, origFetch, 'fetch must remain native in light mode');
+    assert.equal(FakeXHR.prototype.open, origXhrOpen, 'XHR.open must remain native in light mode');
+
+    const longOnerror = '/* https://fallback.example/recover.js */ ' + 'x'.repeat(300);
+    const attrs = new Map([
+      ['src', 'https://loader.example/bundle.js'],
+      ['data-sdk', 'l/1.2.26'],
+      ['nowprocket', ''],
+      ['onload', 'window.__ok=1;'],
+      ['onerror', longOnerror],
+    ]);
+    observerCb([{
+      addedNodes: [{
+        nodeType: 1,
+        tagName: 'SCRIPT',
+        id: 'rand123',
+        className: '',
+        textContent: '',
+        getAttribute: (k) => attrs.get(k) ?? null,
+        hasAttribute: (k) => attrs.has(k),
+      }],
+    }]);
+
+    const drained = sandbox[Symbol.for('__devtools_re_collector_hooks_v1__')].drain();
+    const domEv = drained.events.find((e) => e.type === 'dom_insert');
+    assert.ok(domEv);
+    assert.equal(domEv.data.dataSdk, 'l/1.2.26');
+    assert.equal(domEv.data.nowprocket, true);
+    assert.equal(domEv.data.onloadLength, 'window.__ok=1;'.length);
+    assert.equal(domEv.data.onerrorLength, longOnerror.length);
+    assert.ok(Array.isArray(domEv.data.stack));
+
+    const unpackEv = drained.events.find((e) => e.type === 'unpack_script_attr');
+    assert.ok(unpackEv, 'expected unpack_script_attr for large script onerror');
+    assert.equal(unpackEv.data.attr, 'onerror');
+    assert.equal(unpackEv.data.dataSdk, 'l/1.2.26');
+    assert.equal(unpackEv.data.fullText, longOnerror);
+  });
+
+  it('wraps eval, fetch, and XHR.open when deepHooks is enabled', async () => {
+    const hookSrc = await fs.readFile(resolve(rootDir, 'src/hooks/main-hooks.js'), 'utf8');
+    const origEval = function evalFn(s) { return s; };
+    const origFetch = function fetchFn() { return Promise.resolve({ ok: true }); };
+    function FakeXHR() {}
+    const origXhrOpen = function openFn() {};
+    FakeXHR.prototype.open = origXhrOpen;
+    const sandbox = {
+      Symbol,
+      Map,
+      Set,
+      Object,
+      Array,
+      String,
+      Number,
+      Boolean,
+      Proxy,
+      Reflect,
+      Error,
+      JSON,
+      eval: origEval,
+      fetch: origFetch,
+      XMLHttpRequest: FakeXHR,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox[Symbol.for('__devtools_re_collector_hook_config_v1__')] = { deepHooks: true };
+    vm.runInNewContext(`${hookSrc}\n//# sourceURL=__devtools_re_collector_internal__/main-hooks.js`, sandbox);
+
+    assert.notEqual(sandbox.eval, origEval, 'eval should be wrapped in deep mode');
+    assert.notEqual(sandbox.fetch, origFetch, 'fetch should be wrapped in deep mode');
+    assert.notEqual(FakeXHR.prototype.open, origXhrOpen, 'XHR.open should be wrapped in deep mode');
+  });
 });

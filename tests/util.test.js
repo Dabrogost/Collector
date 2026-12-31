@@ -7,6 +7,7 @@ import {
   sanitizeHostname,
   sanitizePathSegment,
   sanitizeFilename,
+  sanitizeRunLabel,
   formatSessionTimestamp,
   truncateString,
   safeSerialize,
@@ -117,5 +118,14 @@ describe('util.js', () => {
     assert.equal(formatBytes(2048), '2.0 KB');
     assert.equal(formatDuration(450), '450 ms');
     assert.equal(formatDuration(65_000), '1m 5s');
+  });
+
+  it('sanitizes optional run labels cleanly', () => {
+    assert.equal(sanitizeRunLabel('  Baseline Run!  '), 'baseline-run');
+    assert.equal(sanitizeRunLabel('no_hooks'), 'no_hooks');
+    assert.equal(sanitizeRunLabel('***'), '');
+    assert.equal(sanitizeRunLabel('CON'), '');
+    assert.equal(sanitizeRunLabel(''), '');
+    assert.ok(sanitizeRunLabel('a'.repeat(64)).length <= 32);
   });
 });
