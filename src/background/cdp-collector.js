@@ -38,6 +38,12 @@ const MAX_POST_DATA_CHARS = 64000;
 const MAX_WS_FRAMES_PER_SESSION = 2000;
 const MAX_AUDITS_PER_SESSION = 500;
 const CHILD_TARGET_TYPES = new Set(['iframe', 'worker', 'service_worker', 'shared_worker']);
+const AUTO_ATTACH_PARAMS = Object.freeze({
+  autoAttach: true,
+  waitForDebuggerOnStart: false,
+  flatten: true,
+});
+const RECURSIVE_AUTO_ATTACH_TYPES = new Set(['iframe', 'worker']);
 
 // Ephemeral queues to serialize concurrent CDP handlers per requestId / session metadata without storing capture state.
 const inFlightRequestOps = new Map();
@@ -493,11 +499,7 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
 
     if (normalizedOptions.attachChildTargets) {
       try {
-        await sendCdp(tabId, 'Target.setAutoAttach', {
-          autoAttach: true,
-          waitForDebuggerOnStart: false,
-          flatten: true,
-        });
+        await sendCdp(tabId, 'Target.setAutoAttach', AUTO_ATTACH_PARAMS);
       } catch (targetErr) {
         console.warn('Target.setAutoAttach failed:', targetErr);
       }
@@ -584,6 +586,47 @@ export async function attachAndStartCapture({ tab, sessionId, options, reload = 
   }
 }
 
+export async function enableChildTargetDomains(childDebuggee, targetType, options = {}) {
+  try {
+    await sendCdp(childDebuggee, 'Network.enable', {
+      maxTotalBufferSize: 50000000,
+      maxResourceBufferSize: 5000000,
+    });
+  } catch {}
+  try {
+    await sendCdp(childDebuggee, 'Runtime.enable');
+  } catch {}
+  try {
+    await sendCdp(childDebuggee, 'Debugger.enable');
+    await sendCdp(childDebuggee, 'Debugger.setSkipAllPauses', { skip: true });
+  } catch {}
+
+  if (targetType === 'iframe') {
+    try {
+      await sendCdp(childDebuggee, 'Page.enable');
+    } catch {}
+    try {
+      await sendCdp(childDebuggee, 'DOM.enable');
+    } catch {}
+    try {
+      await sendCdp(childDebuggee, 'Audits.enable');
+    } catch {}
+    if (options?.mainHooks) {
+      try {
+        const hookSource = await loadTaggedMainHooksSource({ deepHooks: Boolean(options?.deepHooks) });
+        await sendCdp(childDebuggee, 'Page.addScriptToEvaluateOnNewDocument', { source: hookSource });
+        await sendCdp(childDebuggee, 'Runtime.evaluate', { expression: hookSource }).catch(() => {});
+      } catch {}
+    }
+  }
+
+  if (options?.attachChildTargets !== false && RECURSIVE_AUTO_ATTACH_TYPES.has(targetType)) {
+    try {
+      await sendCdp(childDebuggee, 'Target.setAutoAttach', AUTO_ATTACH_PARAMS);
+    } catch {}
+  }
+}
+
 /**
  * Handle an incoming CDP event for the active capture session (main target or child OOPIF/worker).
  */
@@ -632,13 +675,23 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
       }
 
       const childDebuggee = { tabId, sessionId: childSessionId };
+      const targetType = info.type || 'other';
+      await enableChildTargetDomains(childDebuggee, targetType, active.options);
+
+      if (params?.waitingForDebugger) {
+        try {
+          await sendCdp(childDebuggee, 'Runtime.runIfWaitingForDebugger');
+        } catch {}
+      }
+
       await addEvent({
         sessionId,
         kind: 'target',
         action: 'attached',
         childSessionId,
+        parentSessionId: source.sessionId || null,
         targetId: info.targetId || '',
-        targetType: info.type || 'other',
+        targetType,
         url: truncateString(targetUrl, 1000),
         title: truncateString(info.title || '', 300),
         timestamp: Date.now(),
@@ -646,48 +699,9 @@ export async function handleCdpEvent(source, method, params, onTelemetryChange, 
       await incrementSessionCounts(sessionId, { targets: 1 });
       onActivityLog?.({
         level: 'info',
-        message: `Attached ${info.type || 'target'}: ${truncateString(targetUrl || info.targetId || childSessionId, 110)}`,
+        message: `Attached ${targetType}: ${truncateString(targetUrl || info.targetId || childSessionId, 110)}`,
         timestamp: Date.now(),
       });
-
-      try {
-        await sendCdp(childDebuggee, 'Network.enable', {
-          maxTotalBufferSize: 50000000,
-          maxResourceBufferSize: 5000000,
-        });
-      } catch {}
-      try {
-        await sendCdp(childDebuggee, 'Runtime.enable');
-      } catch {}
-      try {
-        await sendCdp(childDebuggee, 'Debugger.enable');
-        await sendCdp(childDebuggee, 'Debugger.setSkipAllPauses', { skip: true });
-      } catch {}
-
-      if (info.type === 'iframe') {
-        try {
-          await sendCdp(childDebuggee, 'Page.enable');
-        } catch {}
-        try {
-          await sendCdp(childDebuggee, 'DOM.enable');
-        } catch {}
-        try {
-          await sendCdp(childDebuggee, 'Audits.enable');
-        } catch {}
-        if (active.options?.mainHooks) {
-          try {
-            const hookSource = await loadTaggedMainHooksSource({ deepHooks: Boolean(active.options?.deepHooks) });
-            await sendCdp(childDebuggee, 'Page.addScriptToEvaluateOnNewDocument', { source: hookSource });
-            await sendCdp(childDebuggee, 'Runtime.evaluate', { expression: hookSource }).catch(() => {});
-          } catch {}
-        }
-      }
-
-      if (params?.waitingForDebugger) {
-        try {
-          await sendCdp(childDebuggee, 'Runtime.runIfWaitingForDebugger');
-        } catch {}
-      }
 
       onTelemetryChange?.(sessionId);
       break;
